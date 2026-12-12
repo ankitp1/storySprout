@@ -552,7 +552,37 @@
     }
 
     function mediaUrl(id) {
-      return API + '/' + id + '?alt=media&key=' + encodeURIComponent(apiKey) + '&acknowledgeAbuse=true';
+      return 'https://drive.usercontent.google.com/download?id=' + encodeURIComponent(id) + '&export=download&confirm=t';
+    }
+
+    function extractDriveId(idOrUrl) {
+      var s = String(idOrUrl || '');
+      if (!s) return '';
+      if (/^[a-zA-Z0-9_-]{15,80}$/.test(s)) return s;
+      var m1 = s.match(/\/files\/([a-zA-Z0-9_-]{10,80})/);
+      if (m1) return m1[1];
+      var m2 = s.match(/[?&]id=([a-zA-Z0-9_-]{10,80})/);
+      if (m2) return m2[1];
+      return '';
+    }
+
+    function candidateMediaUrls(fileId, fallbackUrl) {
+      var fid = extractDriveId(fileId) || extractDriveId(fallbackUrl);
+      var urls = [];
+      if (fid) {
+        // 1. Google's direct download CDN (supports CORS Access-Control-Allow-Origin: * and avoids googleapis.com 403 bot blocks)
+        urls.push('https://drive.usercontent.google.com/download?id=' + encodeURIComponent(fid) + '&export=download&confirm=t');
+        // 2. Same-origin Vercel Edge streaming proxy (/api/media)
+        urls.push('/api/media?id=' + encodeURIComponent(fid));
+        // 3. Drive v3 API fallback
+        if (apiKey) {
+          urls.push(API + '/' + encodeURIComponent(fid) + '?alt=media&key=' + encodeURIComponent(apiKey) + '&acknowledgeAbuse=true');
+        }
+      }
+      if (fallbackUrl && urls.indexOf(fallbackUrl) === -1) {
+        urls.push(fallbackUrl);
+      }
+      return urls;
     }
 
     function fmtBytes(bytes) {
@@ -998,6 +1028,8 @@
         }
 
         // Download & downscale once to 160x214 JPEG (~12 KB) to free 99% of bitmap RAM
+        var coverCandidates = candidateMediaUrls('', remoteSrc);
+        var coverTry = 0;
         var raw = new Image();
         var finished = false;
         var timer = setTimeout(function () {
@@ -1032,25 +1064,30 @@
               imgEl.src = smallUrl;
               saveOfflineItem('thumb_' + bid, { id: 'thumb_' + bid, bookId: bid, size: smallUrl.length }, smallUrl, function () {});
             } else {
-              imgEl.src = remoteSrc;
+              imgEl.src = coverCandidates[0] || remoteSrc;
             }
           } catch (canvasErr) {
             raw.src = '';
             imgEl.onerror = function () { replaceWithTitleCard(imgEl, title); };
-            imgEl.src = remoteSrc;
+            imgEl.src = coverCandidates[0] || remoteSrc;
           }
           activeImgJobs--;
           pumpImgQueue();
         };
         raw.onerror = function () {
           if (finished) return;
+          coverTry++;
+          if (coverTry < coverCandidates.length) {
+            raw.src = coverCandidates[coverTry];
+            return;
+          }
           finished = true;
           clearTimeout(timer);
           replaceWithTitleCard(imgEl, title);
           activeImgJobs--;
           pumpImgQueue();
         };
-        raw.src = remoteSrc;
+        raw.src = coverCandidates[0] || remoteSrc;
       });
     }
 
@@ -1120,7 +1157,9 @@
         var audio = [], images = [], folders = [];
         for (var i = 0; i < files.length; i++) {
           var f = files[i];
-          if (startsWith(f.mimeType, 'audio/')) audio.push(f);
+          var lowName = String(f.name || '').toLowerCase();
+          var isPlaylist = /\.(m3u8?|cue|pls|nfo|txt|sfv)$/.test(lowName) || f.mimeType.indexOf('mpegurl') !== -1;
+          if (startsWith(f.mimeType, 'audio/') && !isPlaylist) audio.push(f);
           else if (startsWith(f.mimeType, 'image/')) images.push(f);
           else if (f.mimeType === 'application/vnd.google-apps.folder') folders.push(f);
         }
@@ -1589,39 +1628,86 @@
     // =========================================================================
     var activeDownload = null;
 
-    function downloadBinary(url, maxBytes, onProgress, cb) {
-      var x = new XMLHttpRequest();
-      x.open('GET', url, true);
-      x.responseType = 'arraybuffer';
-      x.onprogress = function (e) {
-        if (e && e.lengthComputable) {
-          if (maxBytes && e.total > maxBytes) {
-            x.abort();
-            cb(new Error('File is ' + fmtBytes(e.total) + ', exceeding older iPad browser memory (' + fmtBytes(maxBytes) + ' max per chapter).'));
-            return;
+    function isHtmlPayload(buffer, contentType) {
+      if (contentType && contentType.toLowerCase().indexOf('text/html') !== -1) return true;
+      if (!buffer || buffer.byteLength < 10) return false;
+      var head = new Uint8Array(buffer, 0, Math.min(32, buffer.byteLength));
+      var str = '';
+      for (var i = 0; i < head.length; i++) str += String.fromCharCode(head[i]);
+      var trimmed = str.replace(/^\s+/, '').toLowerCase();
+      return trimmed.indexOf('<!doctype') === 0 || trimmed.indexOf('<html') === 0;
+    }
+
+    function downloadBinary(fileId, fallbackUrl, maxBytes, onProgress, cb) {
+      var urls = candidateMediaUrls(fileId, fallbackUrl);
+      var idx = 0;
+      var aborted = false;
+      var currentXhr = null;
+      var lastErrMsg = 'Network error while downloading.';
+
+      function tryNext() {
+        if (aborted) return;
+        if (idx >= urls.length) {
+          cb(new Error(lastErrMsg));
+          return;
+        }
+        var targetUrl = urls[idx++];
+        var x = new XMLHttpRequest();
+        currentXhr = x;
+        x.open('GET', targetUrl, true);
+        x.responseType = 'arraybuffer';
+        x.onprogress = function (e) {
+          if (aborted) return;
+          if (e && e.lengthComputable) {
+            if (maxBytes && e.total > maxBytes) {
+              aborted = true;
+              x.abort();
+              cb(new Error('File is ' + fmtBytes(e.total) + ', exceeding older iPad browser memory (' + fmtBytes(maxBytes) + ' max per chapter).'));
+              return;
+            }
+            if (onProgress) onProgress(e.loaded, e.total);
           }
-          if (onProgress) onProgress(e.loaded, e.total);
+        };
+        x.onload = function () {
+          if (aborted) return;
+          if (x.status >= 200 && x.status < 300 && x.response) {
+            var buf = x.response;
+            if (maxBytes && buf.byteLength > maxBytes) {
+              cb(new Error('File is too large for browser memory.'));
+              return;
+            }
+            var ct = '';
+            try { ct = x.getResponseHeader('Content-Type') || ''; } catch (e) {}
+            if (isHtmlPayload(buf, ct)) {
+              lastErrMsg = 'Google Drive returned a warning page instead of audio.';
+              tryNext();
+              return;
+            }
+            cb(null, buf, ct);
+          } else {
+            lastErrMsg = x.status === 403
+              ? 'Google Drive temporarily rate-limited downloads (HTTP 403). Wait 1 minute and try again.'
+              : ('Download failed (HTTP ' + x.status + ')');
+            tryNext();
+          }
+        };
+        x.onerror = function () {
+          if (aborted) return;
+          lastErrMsg = 'Network or Google Drive CORS block while downloading.';
+          tryNext();
+        };
+        x.send();
+      }
+
+      tryNext();
+      return {
+        abort: function () {
+          aborted = true;
+          if (currentXhr) {
+            try { currentXhr.abort(); } catch (e) {}
+          }
         }
       };
-      x.onload = function () {
-        if (x.status >= 200 && x.status < 300 && x.response) {
-          var buf = x.response;
-          if (maxBytes && buf.byteLength > maxBytes) {
-            cb(new Error('File is too large for browser memory.'));
-            return;
-          }
-          var ct = '';
-          try { ct = x.getResponseHeader('Content-Type') || ''; } catch (e) {}
-          cb(null, buf, ct);
-        } else if (x.status === 403) {
-          cb(new Error('Google Drive rate-limited this download (HTTP 403). Wait 1 minute and try again.'));
-        } else {
-          cb(new Error('Download failed (HTTP ' + x.status + ')'));
-        }
-      };
-      x.onerror = function () { cb(new Error('Network error while downloading from Google Drive.')); };
-      x.send();
-      return x;
     }
 
     function downloadSingleChapter(book, chIndex, done) {
@@ -1648,7 +1734,7 @@
       renderOfflinePanel();
       renderChapters();
 
-      activeDownload.xhr = downloadBinary(ch.url, MAX_CHAPTER_BYTES, function (loaded, total) {
+      activeDownload.xhr = downloadBinary(ch.id, ch.url, MAX_CHAPTER_BYTES, function (loaded, total) {
         if (!activeDownload) return;
         var pct = total ? Math.round((loaded / total) * 100) : 0;
         if (pct !== activeDownload.pct) {
@@ -1746,7 +1832,7 @@
         renderChapters();
         updateDownloadProgressUI('Saving chapter ' + (step + 1) + ' of ' + queue.length + ': ' + ch.name, Math.round((step / queue.length) * 100));
 
-        activeDownload.xhr = downloadBinary(ch.url, MAX_CHAPTER_BYTES, function (loaded, total) {
+        activeDownload.xhr = downloadBinary(ch.id, ch.url, MAX_CHAPTER_BYTES, function (loaded, total) {
           if (!activeDownload) return;
           var chPct = total ? (loaded / total) : 0;
           var pctInt = Math.round(chPct * 100);
@@ -2367,9 +2453,10 @@
       if (!ch) return;
       var name = ch.name || 'audio';
       if (!/\.[a-z0-9]{2,4}$/i.test(name)) name += '.mp3';
+      var bestUrl = candidateMediaUrls(ch.id, ch.url)[0] || ch.url;
       var f = document.createElement('iframe');
       f.style.display = 'none';
-      f.src = vlcDownloadUrl(ch.url, name);
+      f.src = vlcDownloadUrl(bestUrl, name);
       document.body.appendChild(f);
       setTimeout(function () { try { document.body.removeChild(f); } catch (e) {} }, 1500);
     }
@@ -2468,7 +2555,8 @@
             if (pm) { pm.className = 'playmode'; pm.innerHTML = 'Offline'; }
             showPlayError('Could not read saved audio. Turn off Offline Mode to re-download.', false);
           } else {
-            attachSourceAndStart(ch.url, false);
+            var sUrls1 = candidateMediaUrls(ch.id, ch.url);
+            attachSourceAndStart(sUrls1[streamRetryCount % sUrls1.length] || ch.url, false);
           }
         });
       } else if (isOfflineActive()) {
@@ -2479,7 +2567,8 @@
         showPlayError('This chapter is not saved offline. Turn off "Offline: ON" in the top bar while on Wi-Fi to save it.', false);
       } else {
         if (pm) { pm.className = 'playmode'; pm.innerHTML = 'Connecting to Google Drive&hellip;'; }
-        attachSourceAndStart(ch.url, false);
+        var sUrls2 = candidateMediaUrls(ch.id, ch.url);
+        attachSourceAndStart(sUrls2[streamRetryCount % sUrls2.length] || ch.url, false);
       }
     }
 
