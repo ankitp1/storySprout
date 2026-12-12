@@ -481,6 +481,9 @@
         window.applicationCache.addEventListener('updateready', function () {
           if (window.applicationCache.status === window.applicationCache.UPDATEREADY) {
             try { window.applicationCache.swapCache(); } catch (e) {}
+            if (!wantPlaying) {
+              try { location.reload(); } catch (e2) {}
+            }
           }
         }, false);
       } catch (e) {}
@@ -570,9 +573,21 @@
     }
 
     // =========================================================================
-    // IndexedDB Offline Storage (Chapters as ArrayBuffers + 12KB Cover Thumbs)
+    // Offline Storage Engine (iOS 9.3.5 WebKit Safe!)
+    // IMPORTANT: iOS 8/9 Safari has WebKit Bug 136937 where opening an IndexedDB
+    // transaction across MULTIPLE object stores throws:
+    //   "NotFoundError: DOM IDBDatabase Exception 8"
+    // Therefore we use ONE single object store ('files') passed as a single string
+    // db.transaction('files', mode), keep tiny metadata in localStorage (dlIndex),
+    // queue concurrent open() calls, and provide an automatic WebSQL fallback!
     // =========================================================================
+    var DB_NAME = 'StorySproutOfflineV2';
+    var STORE_NAME = 'files';
     var idbInstance = null;
+    var idbOpening = false;
+    var idbWaiters = [];
+    var sqlDb = null;
+    var useWebSql = false;
     var dlIndex = {};
     var memThumbs = {}; // bookId -> small data:image/jpeg;base64,... (~12 KB)
 
@@ -584,119 +599,288 @@
       try { localStorage.setItem(DL_INDEX_KEY, JSON.stringify(dlIndex)); } catch (e) {}
     }
 
-    function openOfflineDB(cb) {
-      if (idbInstance) { cb(null, idbInstance); return; }
-      var IDB = window.indexedDB || window.webkitIndexedDB;
-      if (!IDB) {
-        cb(new Error('Offline storage is unavailable in this browser. Please use Safari.'));
+    function hasStore(names, target) {
+      if (!names) return false;
+      if (typeof names.contains === 'function') return names.contains(target);
+      for (var i = 0; i < names.length; i++) {
+        if (names[i] === target) return true;
+      }
+      return false;
+    }
+
+    function base64ToArrayBuffer(b64) {
+      var bin = window.atob(b64);
+      var len = bin.length;
+      var buf = new ArrayBuffer(len);
+      var view = new Uint8Array(buf);
+      for (var i = 0; i < len; i++) view[i] = bin.charCodeAt(i);
+      return buf;
+    }
+
+    function arrayBufferToBase64(buffer) {
+      var bytes = new Uint8Array(buffer);
+      var len = bytes.byteLength;
+      var chunkSize = 0x8000;
+      var parts = [];
+      for (var i = 0; i < len; i += chunkSize) {
+        var sub = bytes.subarray(i, Math.min(i + chunkSize, len));
+        parts.push(String.fromCharCode.apply(null, sub));
+      }
+      return window.btoa(parts.join(''));
+    }
+
+    function openWebSqlFallback(cb) {
+      if (sqlDb) { cb(null, sqlDb); return; }
+      if (typeof window.openDatabase !== 'function') {
+        cb(new Error('Offline storage is unavailable in this browser. Make sure Safari Private Browsing is off.'));
         return;
       }
       try {
-        var req = IDB.open('StorySproutLegacyDB', 1);
+        var db = window.openDatabase('StorySproutSQL', '1.0', 'StorySprout Offline Audio', 50 * 1024 * 1024);
+        db.transaction(function (tx) {
+          tx.executeSql('CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, kind TEXT, val TEXT)');
+        }, function (err) {
+          cb(new Error('Could not initialize iPad database: ' + (err && err.message ? err.message : 'SQL error')));
+        }, function () {
+          sqlDb = db;
+          useWebSql = true;
+          cb(null, sqlDb);
+        });
+      } catch (ex) {
+        cb(ex);
+      }
+    }
+
+    // Clean up legacy broken v1 multi-store DB quietly once
+    try {
+      var oldIDB = window.indexedDB || window.webkitIndexedDB;
+      if (oldIDB && !localStorage.getItem('ss_cleaned_v1_idb')) {
+        localStorage.setItem('ss_cleaned_v1_idb', '1');
+        oldIDB.deleteDatabase('StorySproutLegacyDB');
+      }
+    } catch (e) {}
+
+    function flushIdbWaiters(err, db) {
+      var list = idbWaiters.slice(0);
+      idbWaiters = [];
+      idbOpening = false;
+      for (var i = 0; i < list.length; i++) {
+        try { list[i](err, db); } catch (e) {}
+      }
+    }
+
+    function openOfflineDB(cb, forcedVersion) {
+      if (useWebSql) { openWebSqlFallback(cb); return; }
+      if (idbInstance && !forcedVersion) { cb(null, idbInstance); return; }
+
+      var IDB = window.indexedDB || window.webkitIndexedDB;
+      if (!IDB) {
+        openWebSqlFallback(cb);
+        return;
+      }
+
+      idbWaiters.push(cb);
+      if (idbOpening) return;
+      idbOpening = true;
+
+      try {
+        var req = forcedVersion ? IDB.open(DB_NAME, forcedVersion) : IDB.open(DB_NAME);
         req.onupgradeneeded = function (e) {
           var db = e.target.result;
-          if (!db.objectStoreNames.contains('audio_meta')) db.createObjectStore('audio_meta');
-          if (!db.objectStoreNames.contains('audio_data')) db.createObjectStore('audio_data');
+          if (!hasStore(db.objectStoreNames, STORE_NAME)) {
+            db.createObjectStore(STORE_NAME);
+          }
         };
         req.onsuccess = function (e) {
-          idbInstance = e.target.result;
-          cb(null, idbInstance);
+          var db = e.target.result;
+          if (!hasStore(db.objectStoreNames, STORE_NAME)) {
+            var nextVer = (parseInt(db.version, 10) || 1) + 1;
+            try { db.close(); } catch (cErr) {}
+            if (!forcedVersion && nextVer < 10) {
+              idbOpening = false;
+              var pending = idbWaiters.slice(0);
+              idbWaiters = [];
+              openOfflineDB(function (err2, db2) {
+                for (var j = 0; j < pending.length; j++) pending[j](err2, db2);
+              }, nextVer);
+              return;
+            }
+            // IndexedDB refused to create object store -> switch seamlessly to WebSQL!
+            idbOpening = false;
+            var waiters = idbWaiters.slice(0);
+            idbWaiters = [];
+            openWebSqlFallback(function (sqlErr, sDb) {
+              for (var k = 0; k < waiters.length; k++) waiters[k](sqlErr, sDb);
+            });
+            return;
+          }
+          db.onversionchange = function (ev) {
+            try { ev.target.close(); } catch (ex) {}
+            idbInstance = null;
+          };
+          idbInstance = db;
+          flushIdbWaiters(null, db);
         };
         req.onerror = function () {
-          cb(new Error('Cannot open iPad storage. Make sure Safari Private Browsing is off.'));
+          // Fall back to WebSQL if IndexedDB is blocked or broken on this iOS build
+          idbOpening = false;
+          var waiters = idbWaiters.slice(0);
+          idbWaiters = [];
+          openWebSqlFallback(function (sqlErr, sDb) {
+            for (var k = 0; k < waiters.length; k++) waiters[k](sqlErr, sDb);
+          });
         };
       } catch (err) {
-        cb(err);
+        idbOpening = false;
+        var waiters2 = idbWaiters.slice(0);
+        idbWaiters = [];
+        openWebSqlFallback(function (sqlErr, sDb) {
+          for (var k = 0; k < waiters2.length; k++) waiters2[k](sqlErr, sDb);
+        });
       }
     }
 
     function syncDlIndexFromDB(done) {
-      openOfflineDB(function (err, db) {
-        if (err || !db) { if (done) done(); return; }
-        try {
-          var tx = db.transaction(['audio_meta'], 'readonly');
-          var store = tx.objectStore('audio_meta');
-          var fresh = {};
-          var cursorReq = store.openCursor();
-          cursorReq.onsuccess = function (e) {
-            var cursor = e.target.result;
-            if (cursor) {
-              var val = cursor.value;
-              var key = String(cursor.key);
-              if (val && key.indexOf('cover_') !== 0 && key.indexOf('thumb_') !== 0) {
-                fresh[key] = { bookId: val.bookId, size: val.size || 0, mime: val.mime || 'audio/mpeg' };
-              }
-              cursor.continue();
-            }
-          };
-          tx.oncomplete = function () {
-            dlIndex = fresh;
-            persistDlIndex();
-            if (done) done();
-          };
-          tx.onerror = function () { if (done) done(); };
-        } catch (ex) {
-          if (done) done();
-        }
+      openOfflineDB(function () {
+        if (done) done();
       });
     }
 
-    function saveOfflineItem(key, meta, payload, cb) {
+    function recordMetaIfChapter(key, meta) {
+      if (key.indexOf('cover_') !== 0 && key.indexOf('thumb_') !== 0 && meta) {
+        dlIndex[key] = { bookId: meta.bookId, size: meta.size || 0, mime: meta.mime || 'audio/mpeg' };
+        persistDlIndex();
+      }
+    }
+
+    function saveViaWebSql(key, meta, payload, cb, retried) {
+      openWebSqlFallback(function (err, db) {
+        if (err || !db) { cb(err || new Error('Database unavailable')); return; }
+        var isStr = typeof payload === 'string';
+        var encoded = isStr ? payload : arrayBufferToBase64(payload);
+        var kind = isStr ? 'str' : 'ab';
+        db.transaction(function (tx) {
+          tx.executeSql('INSERT OR REPLACE INTO files (id, kind, val) VALUES (?, ?, ?)', [key, kind, encoded]);
+        }, function (sqlErr) {
+          if (!retried) {
+            setTimeout(function () { saveViaWebSql(key, meta, payload, cb, true); }, 350);
+            return;
+          }
+          cb(new Error(sqlErr && sqlErr.message ? sqlErr.message : 'iPad storage quota full'));
+        }, function () {
+          recordMetaIfChapter(key, meta);
+          cb(null);
+        });
+      });
+    }
+
+    function saveOfflineItem(key, meta, payload, cb, retried) {
+      if (useWebSql) { saveViaWebSql(key, meta, payload, cb, retried); return; }
       openOfflineDB(function (err, db) {
         if (err) { cb(err); return; }
+        if (useWebSql) { saveViaWebSql(key, meta, payload, cb, retried); return; }
         try {
-          var tx = db.transaction(['audio_meta', 'audio_data'], 'readwrite');
-          tx.objectStore('audio_meta').put(meta, key);
-          tx.objectStore('audio_data').put(payload, key);
+          // CRITICAL for iOS 9: pass STORE_NAME as a SINGLE STRING, never a multi-store array!
+          var tx = db.transaction(STORE_NAME, 'readwrite');
+          var req = tx.objectStore(STORE_NAME).put(payload, key);
           tx.oncomplete = function () {
-            if (key.indexOf('cover_') !== 0 && key.indexOf('thumb_') !== 0) {
-              dlIndex[key] = { bookId: meta.bookId, size: meta.size || 0, mime: meta.mime || 'audio/mpeg' };
-              persistDlIndex();
-            }
+            recordMetaIfChapter(key, meta);
             cb(null);
           };
-          tx.onerror = function () {
-            var txErr = tx.error ? (tx.error.name + ': ' + tx.error.message) : 'iPad storage full or blocked';
-            cb(new Error(txErr));
-          };
-          tx.onabort = function () {
-            var abErr = tx.error ? (tx.error.name + ': ' + tx.error.message) : 'Storage write aborted (check free space on iPad)';
-            cb(new Error(abErr));
+          tx.onerror = tx.onabort = function () {
+            // On iOS 9 Safari, the transaction that triggers the "Increase storage?" prompt
+            // can abort even when the user taps Increase; retrying once succeeds!
+            if (!retried) {
+              setTimeout(function () { saveOfflineItem(key, meta, payload, cb, true); }, 350);
+              return;
+            }
+            var rawErr = (req && req.error) || tx.error;
+            var msg = rawErr ? ((rawErr.name || 'Error') + ': ' + (rawErr.message || '')) : 'iPad storage full or blocked';
+            cb(new Error(msg));
           };
         } catch (ex) {
+          if (!retried && ex && (ex.name === 'NotFoundError' || ex.name === 'InvalidStateError')) {
+            try { db.close(); } catch (cErr) {}
+            idbInstance = null;
+            // If iOS 9 IDB still throws NotFoundError, switch seamlessly to WebSQL!
+            if (ex.name === 'NotFoundError') {
+              useWebSql = true;
+              saveViaWebSql(key, meta, payload, cb, true);
+              return;
+            }
+            setTimeout(function () { saveOfflineItem(key, meta, payload, cb, true); }, 250);
+            return;
+          }
           cb(ex);
         }
       });
     }
 
+    function getViaWebSql(key, cb) {
+      openWebSqlFallback(function (err, db) {
+        if (err || !db) { cb(err); return; }
+        db.readTransaction(function (tx) {
+          tx.executeSql('SELECT kind, val FROM files WHERE id = ?', [key], function (t, res) {
+            if (res && res.rows && res.rows.length > 0) {
+              var row = res.rows.item(0);
+              var data = row.kind === 'ab' ? base64ToArrayBuffer(row.val) : row.val;
+              cb(null, { meta: dlIndex[key] || {}, buffer: data });
+            } else {
+              cb(null, null);
+            }
+          }, function (t, sqlErr) {
+            cb(sqlErr || new Error('SQL read error'));
+          });
+        });
+      });
+    }
+
     function getOfflineItem(key, cb) {
+      if (useWebSql) { getViaWebSql(key, cb); return; }
       openOfflineDB(function (err, db) {
         if (err) { cb(err); return; }
+        if (useWebSql) { getViaWebSql(key, cb); return; }
         try {
-          var tx = db.transaction(['audio_meta', 'audio_data'], 'readonly');
-          var metaReq = tx.objectStore('audio_meta').get(key);
-          var dataReq = tx.objectStore('audio_data').get(key);
-          var metaVal = null, dataVal = null;
-          metaReq.onsuccess = function () { metaVal = metaReq.result; };
+          var tx = db.transaction(STORE_NAME, 'readonly');
+          var dataReq = tx.objectStore(STORE_NAME).get(key);
+          var dataVal = null;
           dataReq.onsuccess = function () { dataVal = dataReq.result; };
           tx.oncomplete = function () {
-            if (dataVal) cb(null, { meta: metaVal || {}, buffer: dataVal });
+            if (dataVal) cb(null, { meta: dlIndex[key] || {}, buffer: dataVal });
             else cb(null, null);
           };
           tx.onerror = function () { cb(tx.error || new Error('Read failed')); };
         } catch (ex) {
+          if (ex && ex.name === 'NotFoundError') {
+            useWebSql = true;
+            getViaWebSql(key, cb);
+            return;
+          }
           cb(ex);
         }
       });
     }
 
     function deleteOfflineItem(key, cb) {
+      if (useWebSql) {
+        openWebSqlFallback(function (err, db) {
+          if (err || !db) { if (cb) cb(err); return; }
+          db.transaction(function (tx) {
+            tx.executeSql('DELETE FROM files WHERE id = ?', [key]);
+          }, function (e) { if (cb) cb(e); }, function () {
+            delete dlIndex[key];
+            persistDlIndex();
+            if (cb) cb(null);
+          });
+        });
+        return;
+      }
       openOfflineDB(function (err, db) {
         if (err) { if (cb) cb(err); return; }
+        if (useWebSql) { deleteOfflineItem(key, cb); return; }
         try {
-          var tx = db.transaction(['audio_meta', 'audio_data'], 'readwrite');
-          tx.objectStore('audio_meta').delete(key);
-          tx.objectStore('audio_data').delete(key);
+          var tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).delete(key);
           tx.oncomplete = function () {
             delete dlIndex[key];
             persistDlIndex();
@@ -2273,6 +2457,12 @@
                 return;
               }
             } catch (blobErr) {}
+          }
+          if (!err && !rec) {
+            delete dlIndex[ch.id];
+            persistDlIndex();
+            renderOfflinePanel();
+            renderChapters();
           }
           if (isOfflineActive()) {
             if (pm) { pm.className = 'playmode'; pm.innerHTML = 'Offline'; }
