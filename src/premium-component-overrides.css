@@ -44,7 +44,8 @@
 }
 
 /* Finished Badge - Green */
-.book-card div:has(+ *):has(> *:contains("Finished")) {
+.book-card div[style*="background: #4caf50"],
+.book-card div[style*="background: '#4caf50'"] {
   background: linear-gradient(135deg, rgba(82, 190, 128, 0.4), rgba(82, 190, 128, 0.2)) !important;
   border: 1px solid rgba(82, 190, 128, 0.4) !important;
 }

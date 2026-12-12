@@ -1,0 +1,10 @@
+CACHE MANIFEST
+# storysprout-legacy-dev
+
+CACHE:
+/
+/legacy.html
+/favicon.svg
+
+NETWORK:
+*

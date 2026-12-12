@@ -12,7 +12,18 @@
           var k = '%VITE_GOOGLE_API_KEY%';
           var f = '%VITE_GOOGLE_DRIVE_FOLDER_ID%';
           function goLegacy() {
-            location.replace('/legacy.html?k=' + encodeURIComponent(k) + '&f=' + encodeURIComponent(f));
+            var savedOk = false;
+            try {
+              if (k && k.indexOf('VITE_') === -1 && f && f.indexOf('VITE_') === -1) {
+                localStorage.setItem('ss_legacy_cfg', JSON.stringify({ k: k, f: f }));
+                savedOk = !!localStorage.getItem('ss_legacy_cfg');
+              }
+            } catch (e) {}
+            if (savedOk) {
+              location.replace('/legacy.html');
+            } else {
+              location.replace('/legacy.html?k=' + encodeURIComponent(k) + '&f=' + encodeURIComponent(f));
+            }
           }
           var ua = navigator.userAgent || '';
           // On iOS every browser is WebKit; Chrome reports as "CriOS", not "Chrome".

@@ -37,8 +37,12 @@ export default function Player() {
   const [imgError, setImgError] = useState(false);
   const [audioError, setAudioError] = useState(null);
   const [playbackRate, setPlaybackRate] = useState(() => {
-    const saved = parseFloat(localStorage.getItem('storysprout-playback-rate'));
-    return PLAYBACK_SPEEDS.includes(saved) ? saved : 1;
+    try {
+      const saved = parseFloat(window.localStorage && typeof window.localStorage.getItem === 'function' ? window.localStorage.getItem('storysprout-playback-rate') : '');
+      return PLAYBACK_SPEEDS.includes(saved) ? saved : 1;
+    } catch (e) {
+      return 1;
+    }
   });
 
   // Offline State & Resolvers
@@ -445,7 +449,8 @@ export default function Player() {
     if (audio && audioUrl) {
       audio.load();
       if (isPlaying) {
-        audio.play().catch(e => console.log('Playback error:', e));
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') p.catch(e => console.log('Playback error:', e));
       }
     }
   }, [audioUrl, book.type]);
@@ -457,7 +462,11 @@ export default function Player() {
       audio.defaultPlaybackRate = playbackRate;
       audio.playbackRate = playbackRate;
     }
-    localStorage.setItem('storysprout-playback-rate', String(playbackRate));
+    try {
+      if (window.localStorage && typeof window.localStorage.setItem === 'function') {
+        window.localStorage.setItem('storysprout-playback-rate', String(playbackRate));
+      }
+    } catch (e) {}
   }, [playbackRate, audioUrl]);
 
   const cyclePlaybackSpeed = () => {
@@ -480,17 +489,20 @@ export default function Player() {
       if (isPlaying) {
         audioRef.current.pause();
       } else {
-        audioRef.current.play().catch(e => {
-          console.error("Playback error:", e);
-          if (e.name === 'NotAllowedError') {
-            setAudioError("Your browser blocked autoplay. Please tap the play button manually.");
-          } else if (e.name === 'NotSupportedError') {
-            setAudioError("This audio format is not supported by your browser.");
-          } else {
-            setAudioError("Unable to play this chapter. This could be due to a poor connection or API rate limits.");
-          }
-          setIsPlaying(false);
-        });
+        const playPromise = audioRef.current.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(e => {
+            console.error("Playback error:", e);
+            if (e.name === 'NotAllowedError') {
+              setAudioError("Your browser blocked autoplay. Please tap the play button manually.");
+            } else if (e.name === 'NotSupportedError') {
+              setAudioError("This audio format is not supported by your browser.");
+            } else {
+              setAudioError("Unable to play this chapter. This could be due to a poor connection or API rate limits.");
+            }
+            setIsPlaying(false);
+          });
+        }
       }
       setIsPlaying(!isPlaying);
     }

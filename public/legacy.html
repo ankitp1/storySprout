@@ -1,18 +1,24 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" manifest="/legacy.appcache">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <!-- No maximum-scale=1.0: iOS 9.3 WebKit disables 0ms fast-tap when zoom is locked! -->
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <title>StorySprout (Legacy)</title>
+  <title>StorySprout</title>
   <!--
-    Legacy player for very old browsers (e.g. iPad on iOS 9.3.5 / Mobile Safari 9)
-    that cannot run the main React app. Deliberately written in ES5 with no CSS
-    variables, no CSS grid, no fetch, and native <audio> controls so it works on
-    a ~2016 Safari. Config (Drive folder + API key) arrives via ?k=&f= query.
+    Ultra-lightweight, 100%-offline-capable player for older iPads (iOS 9.3.5 / Safari 9).
+    - Pure ES5 (no arrow functions, let/const, template literals, fetch, CSS grid, or CSS vars)
+    - HTML5 AppCache (legacy.appcache) so the app boots instantly with Wi-Fi completely OFF
+    - Downscales multi-MB Drive covers once to ~12 KB 160x214 thumbnails in IndexedDB (99% less RAM)
+    - Dedicated "Offline Mode" toggle to cut all network traffic and lag completely
   -->
   <style>
-    * { -webkit-box-sizing: border-box; box-sizing: border-box; }
+    * {
+      -webkit-box-sizing: border-box;
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: rgba(0,0,0,0);
+    }
     html, body { margin: 0; padding: 0; }
     body {
       font-family: -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -20,61 +26,148 @@
       color: #2d3436;
       -webkit-text-size-adjust: 100%;
     }
+    button, input, .card, .continue, .resume {
+      -ms-touch-action: manipulation;
+      touch-action: manipulation;
+    }
+
+    /* Top bar */
     .topbar {
       background: #ff6b6b;
       color: #fff;
-      padding: 12px 16px;
-      font-size: 20px;
+      padding: 11px 14px;
+      font-size: 19px;
       font-weight: bold;
       position: relative;
+      min-height: 48px;
+    }
+    .topbar.offline-on {
+      background: #15803d;
     }
     .topbar .back {
       display: none;
       position: absolute;
-      left: 10px;
-      top: 8px;
-      background: rgba(255,255,255,0.25);
+      left: 8px;
+      top: 7px;
+      background: rgba(255,255,255,0.24);
       color: #fff;
       border: 0;
       border-radius: 6px;
-      padding: 6px 12px;
-      font-size: 15px;
+      padding: 8px 11px;
+      font-size: 14px;
+      font-weight: bold;
       -webkit-appearance: none;
     }
-    .topbar.has-back .title { padding-left: 70px; }
-    .topbar .title { display: inline-block; }
-    .wrap { padding: 12px; max-width: 1100px; margin: 0 auto; }
-    .note { color: #888; font-size: 14px; padding: 8px 4px; }
+    .topbar .top-actions {
+      position: absolute;
+      right: 8px;
+      top: 7px;
+    }
+    .topbar .topbtn {
+      background: rgba(255,255,255,0.22);
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-left: 5px;
+      font-size: 13px;
+      font-weight: bold;
+      -webkit-appearance: none;
+    }
+    .topbar .topbtn.active {
+      background: #fff;
+      color: #15803d;
+    }
+    .topbar .topbtn:active, .topbar .back:active { opacity: 0.75; }
+    .topbar .topbtn[disabled] { opacity: 0.5; }
+    .topbar.has-back .title { padding-left: 82px; }
+    .topbar .title {
+      display: block;
+      padding-right: 170px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wrap { padding: 10px; max-width: 1100px; margin: 0 auto; }
+
+    /* Banners */
+    .crios-tip {
+      display: none;
+      background: #eef6ff;
+      border: 1px solid #93c5fd;
+      color: #1e3a8a;
+      border-radius: 8px;
+      padding: 9px 12px;
+      margin: 0 4px 10px;
+      font-size: 13px;
+      line-height: 1.35;
+    }
+    .net-banner {
+      display: none;
+      background: #dcfce7;
+      border: 1px solid #86efac;
+      color: #14532d;
+      border-radius: 8px;
+      padding: 9px 12px;
+      margin: 0 4px 10px;
+      font-size: 13px;
+      font-weight: bold;
+    }
 
     /* Continue-listening card */
     .continue {
       display: none; background: #fff; border: 1px solid #e2e8f0;
       border-left: 6px solid #ff6b6b; border-radius: 10px; padding: 10px;
-      margin: 0 4px 12px; cursor: pointer; overflow: hidden;
+      margin: 0 4px 10px; cursor: pointer; overflow: hidden;
     }
+    .continue:active { background: #f1f5f9; }
     .continue:after { content: ""; display: block; clear: both; }
     .continue .cont-cover {
-      float: left; width: 56px; height: 56px; border-radius: 8px;
+      float: left; width: 52px; height: 52px; border-radius: 8px;
       background: #dfe6e9; overflow: hidden; margin-right: 12px; text-align: center;
+      line-height: 52px; font-weight: bold; color: #475569; font-size: 18px;
     }
-    .continue .cont-cover img { width: 56px; height: 56px; }
+    .continue .cont-cover img { width: 52px; height: 52px; display: block; }
     .continue .cont-txt { overflow: hidden; }
-    .continue .cont-k { color: #ff6b6b; font-size: 12px; font-weight: bold;
-      text-transform: uppercase; letter-spacing: 0.5px; }
-    .continue .cont-t { font-weight: bold; font-size: 16px; margin: 2px 0; }
-    .continue .cont-s { color: #888; font-size: 13px; }
+    .continue .cont-k { color: #ff6b6b; font-size: 11px; font-weight: bold;
+      text-transform: uppercase; letter-spacing: 0.4px; }
+    .continue .cont-t { font-weight: bold; font-size: 15px; margin: 2px 0; }
+    .continue .cont-s { color: #64748b; font-size: 13px; }
     .err { color: #c0392b; }
 
-    /* Search / filter box */
-    .searchrow { padding: 4px 4px 10px; }
+    /* Search & filter toolbar */
+    .searchrow { padding: 2px 4px 8px; }
     .search {
       width: 100%; -webkit-appearance: none; box-sizing: border-box;
-      border: 1px solid #e2e8f0; border-radius: 22px; padding: 11px 16px;
-      font-size: 16px; background: #fff url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23999' stroke-width='2'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>") no-repeat 14px center;
-      padding-left: 42px;
+      border: 1px solid #cbd5e1; border-radius: 20px; padding: 10px 15px;
+      font-size: 16px; background: #fff;
+    }
+    .filterrow { padding: 0 4px 8px; }
+    .fpill {
+      -webkit-appearance: none;
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 16px;
+      padding: 7px 13px;
+      margin-right: 6px;
+      margin-bottom: 6px;
+      font-size: 13px;
+      font-weight: bold;
+      color: #475569;
+    }
+    .fpill.on {
+      background: #ff6b6b;
+      border-color: #ff6b6b;
+      color: #fff;
+    }
+    .fpill.lite-on {
+      background: #0f172a;
+      border-color: #0f172a;
+      color: #fff;
     }
 
-    /* Book grid via float/flex, NOT css grid */
+    /* Book grid — zero transform/shadow lag during scroll on iOS 9 Retina */
     .books { font-size: 0; }
     .card {
       display: inline-block;
@@ -88,173 +181,243 @@
       font-size: 14px;
       cursor: pointer;
     }
-    .card:active { background: #f1f5f9; -webkit-transform: scale(0.97); transform: scale(0.97); }
+    .card:active { background: #eef2f6; }
     .cover {
       display: block;
       position: relative;
       width: 100%;
-      height: 180px;
-      background: #dfe6e9;
+      height: 175px;
+      background: #e2e8f0;
       text-align: center;
       overflow: hidden;
     }
-    .cover img { width: 100%; height: 180px; }
-    /* Progress / finished badges on covers */
+    .cover img { width: 100%; height: 175px; display: block; }
     .badge {
       position: absolute; top: 6px; right: 6px; z-index: 2;
-      background: rgba(255,107,107,0.95); color: #fff; font-weight: bold;
-      font-size: 12px; border-radius: 12px; padding: 3px 8px;
+      background: #ff6b6b; color: #fff; font-weight: bold;
+      font-size: 11px; border-radius: 10px; padding: 3px 7px;
     }
-    .badge.done { background: rgba(34,153,84,0.95); }
+    .badge.done { background: #16a34a; }
+    .dlbadge {
+      position: absolute; top: 6px; left: 6px; z-index: 2;
+      background: #15803d; color: #fff; font-weight: bold;
+      font-size: 11px; border-radius: 10px; padding: 3px 7px;
+    }
+    .dlbadge.part { background: #2563eb; }
     .pbar { position: absolute; left: 0; right: 0; bottom: 0; height: 5px; background: rgba(0,0,0,0.12); z-index: 2; }
     .pbar i { display: block; height: 5px; background: #ff6b6b; }
-    .pbar.done i { background: #229954; }
+    .pbar.done i { background: #16a34a; }
     .cover .ph {
       display: block;
-      padding: 14px 8px;
-      color: #636e72;
+      height: 100%;
+      padding: 32px 10px 12px;
+      color: #fff;
       font-weight: bold;
+      font-size: 15px;
       line-height: 1.3;
     }
-    .card .label { padding: 8px; font-weight: bold; }
-    .card .series { color: #888; font-weight: normal; font-size: 12px; }
+    .card .label { padding: 8px; font-weight: bold; line-height: 1.25; }
+    .card .series { color: #64748b; font-weight: normal; font-size: 12px; margin-top: 2px; }
 
     /* Detail view */
     .detail { display: none; }
     .detail:after { content: ""; display: block; clear: both; }
     .player-col, .chapters-col { width: 100%; }
-    .detail .hero { text-align: center; padding: 8px 0 4px; }
+    .detail .hero { text-align: center; padding: 6px 0 4px; }
     .detail .hero img, .detail .hero .ph2 {
-      width: 150px; height: 200px; border-radius: 10px; display: inline-block;
-      background: #dfe6e9; color: #636e72; font-weight: bold;
+      width: 144px; height: 192px; border-radius: 10px; display: inline-block;
+      background: #64748b; color: #fff; font-weight: bold;
     }
-    .detail .ph2 { line-height: 200px; }
-    .detail h2 { text-align: center; margin: 8px 12px 0; }
-    .detail .sub { text-align: center; color: #888; margin: 2px 0 10px; }
-    /* Keep the native audio element around for playback but hide its
-       cramped built-in controls (old iOS only shows a tiny play button). */
+    .detail .ph2 { padding: 34px 12px; vertical-align: top; line-height: 1.3; font-size: 15px; }
+    .detail h2 { text-align: center; margin: 6px 10px 0; font-size: 19px; }
+    .detail .sub { text-align: center; color: #64748b; margin: 2px 0 6px; font-size: 13px; }
     audio { width: 1px; height: 1px; position: absolute; left: -9999px; }
-    .nowplaying { font-weight: bold; padding: 4px 4px 10px; }
+    .nowplaying { font-weight: bold; padding: 4px 4px 2px; text-align: center; font-size: 15px; }
+    .playmode { font-size: 12px; color: #64748b; text-align: center; padding-bottom: 6px; }
+    .playmode.local { color: #15803d; font-weight: bold; }
+    .playerr {
+      display: none;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #b91c1c;
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin: 4px 4px 8px;
+      font-size: 13px;
+      text-align: center;
+    }
+    .playerr button {
+      -webkit-appearance: none;
+      background: #dc2626;
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: bold;
+      margin-left: 6px;
+    }
 
-    /* Custom control bar (works on iOS 9 WebKit) */
+    /* Custom player controls */
     .seekrow { padding: 4px 4px 2px; }
-    .seek { width: 100%; -webkit-appearance: none; appearance: none; height: 6px;
+    .seek { width: 100%; -webkit-appearance: none; appearance: none; height: 8px;
       border-radius: 4px; background: #dfe6e9; margin: 6px 0; }
-    .seek::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px;
+    .seek::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px;
       border-radius: 50%; background: #ff6b6b; }
-    .times { font-size: 12px; color: #888; }
+    .times { font-size: 12px; color: #64748b; }
     .times .cur { float: left; }
     .times .dur { float: right; }
     .times:after { content: ""; display: block; clear: both; }
-    .controls { text-align: center; padding: 8px 0 14px; }
+    .controls { text-align: center; padding: 8px 0 12px; }
     .ctrl {
-      -webkit-appearance: none; background: #fff; border: 1px solid #e2e8f0;
-      border-radius: 50%; width: 52px; height: 52px; margin: 0 6px;
-      font-size: 20px; color: #2d3436; vertical-align: middle; padding: 0;
+      -webkit-appearance: none; background: #fff; border: 1px solid #cbd5e1;
+      border-radius: 50%; width: 52px; height: 52px; margin: 0 5px;
+      font-size: 17px; font-weight: bold; color: #2d3436; vertical-align: middle; padding: 0;
     }
     .ctrl.small { width: 44px; height: 44px; font-size: 14px; }
-    .ctrl.play { width: 64px; height: 64px; background: #ff6b6b; color: #fff;
+    .ctrl.play { width: 66px; height: 66px; background: #ff6b6b; color: #fff;
       border-color: #ff6b6b; font-size: 26px; }
     .ctrl[disabled] { opacity: 0.35; }
-    .ctrl:active { -webkit-transform: scale(0.92); transform: scale(0.92); }
-    .ctrl.play:active { background: #ee5a5a; }
-    .chapter:active, .vlcbtn:active, .pill:active { background: #eef2f6; }
+    .ctrl:active { background: #e2e8f0; }
+    .ctrl.play:active { background: #e05252; }
+    .chapter:active, .savebtn:active, .pill:active { background: #e2e8f0; }
 
-    /* Secondary controls: speed + sleep timer */
-    .controls2 { text-align: center; padding: 0 0 12px; }
+    .controls2 { text-align: center; padding: 0 0 10px; }
     .pill {
-      -webkit-appearance: none; background: #fff; border: 1px solid #e2e8f0;
-      border-radius: 18px; padding: 8px 14px; margin: 0 5px; font-size: 14px;
+      -webkit-appearance: none; background: #fff; border: 1px solid #cbd5e1;
+      border-radius: 18px; padding: 8px 14px; margin: 0 4px; font-size: 14px;
       font-weight: bold; color: #2d3436; min-width: 92px;
     }
     .pill.on { background: #ff6b6b; color: #fff; border-color: #ff6b6b; }
 
-    /* Resume overlay when iOS suspends audio (lock / app switch) */
     .resume {
       display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
       background: #ff6b6b; color: #fff; text-align: center; padding: 16px;
       font-size: 17px; font-weight: bold; cursor: pointer;
-      -webkit-box-shadow: 0 -2px 8px rgba(0,0,0,0.2); box-shadow: 0 -2px 8px rgba(0,0,0,0.2);
     }
-    .chrow { display: block; margin-bottom: 8px; font-size: 0; }
+
+    /* Offline Download Panel */
+    .offline-box {
+      background: #f0fdf4;
+      border: 1px solid #86efac;
+      border-radius: 10px;
+      padding: 11px 12px;
+      margin: 4px 0 12px;
+      font-size: 13px;
+      color: #14532d;
+    }
+    .offline-box.warn {
+      background: #fff7ed;
+      border-color: #fdba74;
+      color: #7c2d12;
+    }
+    .offline-title { font-weight: bold; font-size: 14px; margin-bottom: 3px; }
+    .offline-sub { color: #166534; font-size: 12px; margin-bottom: 8px; line-height: 1.35; }
+    .offline-box.warn .offline-sub { color: #9a3412; }
+    .dl-main-btn {
+      -webkit-appearance: none;
+      background: #16a34a;
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: bold;
+      margin-right: 8px;
+      margin-top: 2px;
+    }
+    .dl-main-btn[disabled] { opacity: 0.5; }
+    .dl-sec-btn {
+      -webkit-appearance: none;
+      background: #fff;
+      color: #b91c1c;
+      border: 1px solid #fca5a5;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-weight: bold;
+      margin-top: 2px;
+    }
+    .dl-prog-wrap { display: none; margin-top: 8px; }
+    .dl-prog-bar {
+      width: 100%; height: 8px; background: #dcfce7;
+      border-radius: 4px; overflow: hidden; margin-top: 4px;
+    }
+    .dl-prog-bar i { display: block; height: 8px; width: 0%; background: #16a34a; }
+
+    /* Chapters list */
+    .chrow { display: block; margin-bottom: 7px; font-size: 0; }
     .chapter {
       display: inline-block;
       vertical-align: middle;
-      width: 78%;
+      width: 74%;
       text-align: left;
       background: #fff;
-      border: 1px solid #e2e8f0;
+      border: 1px solid #cbd5e1;
       border-radius: 8px 0 0 8px;
       border-right: 0;
-      padding: 12px 14px;
-      font-size: 16px;
+      padding: 12px 11px;
+      font-size: 15px;
       -webkit-appearance: none;
       color: #2d3436;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
-    .chapter.active { background: #ff6b6b; color: #fff; border-color: #ff6b6b; }
-    .vlcbtn {
+    .chapter .chsize { color: #64748b; font-size: 12px; margin-left: 6px; }
+    .chapter.active { background: #ff6b6b; color: #fff; border-color: #ff6b6b; font-weight: bold; }
+    .chapter.active .chsize { color: rgba(255,255,255,0.9); }
+    .chapter.disabled-offline { opacity: 0.45; }
+    .savebtn {
       display: inline-block;
       vertical-align: middle;
-      width: 22%;
+      width: 26%;
       text-align: center;
-      background: #f1f5f9;
-      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
       border-radius: 0 8px 8px 0;
       padding: 12px 4px;
       font-size: 13px;
       font-weight: bold;
-      color: #e8590c;
+      color: #15803d;
       -webkit-appearance: none;
-      height: 100%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .vlcbtn.done { background: #e8590c; color: #fff; border-color: #e8590c; }
-    /* Offline / download-to-VLC banner */
-    .offline {
-      background: #fff7ed; border: 1px solid #fed7aa; border-radius: 10px;
-      padding: 10px 12px; margin: 4px 4px 14px; font-size: 13px; color: #7c4a12;
-    }
-    .offline .dlall {
-      display: block; width: 100%; margin-top: 8px; -webkit-appearance: none;
-      background: #e8590c; color: #fff; border: 0; border-radius: 8px;
-      padding: 11px; font-size: 15px; font-weight: bold;
-    }
-    .offline .hint { display: none; margin-top: 8px; color: #9a6a2c; }
-    .spin { text-align: center; padding: 30px; color: #888; }
+    .savebtn.saved { background: #dcfce7; color: #166534; border-color: #86efac; }
+    .savebtn.busy { background: #eff6ff; color: #1d4ed8; }
+    .savebtn.vlc { background: #fff7ed; color: #c2410c; }
+
+    .spin { text-align: center; padding: 26px 14px; color: #64748b; font-size: 15px; line-height: 1.45; }
     .retry {
       background: #ff6b6b; color: #fff; border: 0; border-radius: 8px;
-      padding: 10px 18px; font-size: 15px; -webkit-appearance: none; margin-top: 8px;
+      padding: 10px 18px; font-size: 15px; font-weight: bold; -webkit-appearance: none; margin-top: 10px;
     }
 
-    /* ===== Responsive: tablets / larger phones ===== */
-    /* 3-up grid and taller covers once there's room (iPad portrait ~768px). */
     @media (min-width: 600px) {
-      .topbar { font-size: 22px; padding: 14px 18px; }
+      .topbar { font-size: 21px; padding: 13px 16px; }
       .card { width: 29.33%; margin: 2%; }
-      .cover, .cover img { height: 220px; }
+      .cover, .cover img { height: 210px; }
       .card .label { font-size: 15px; }
-      .detail .hero img, .detail .hero .ph2 { width: 190px; height: 250px; }
-      .detail .ph2 { line-height: 250px; }
-      .ctrl { width: 58px; height: 58px; font-size: 22px; }
-      .ctrl.small { width: 50px; height: 50px; }
-      .ctrl.play { width: 72px; height: 72px; font-size: 30px; }
+      .detail .hero img, .detail .hero .ph2 { width: 170px; height: 226px; }
+      .ctrl { width: 56px; height: 56px; font-size: 19px; }
+      .ctrl.small { width: 48px; height: 48px; }
+      .ctrl.play { width: 70px; height: 70px; font-size: 28px; }
     }
 
-    /* 4-up grid on wide screens (iPad landscape ~1024px). */
     @media (min-width: 900px) {
       .card { width: 21%; margin: 2%; }
-      .cover, .cover img { height: 240px; }
+      .cover, .cover img { height: 228px; }
     }
 
-    /* Landscape on tablets: cover + controls on the left, chapters on the
-       right so nothing needs scrolling past the player. */
     @media (min-width: 760px) and (orientation: landscape) {
       .player-col {
-        float: left; width: 42%; padding-right: 20px;
-        position: -webkit-sticky; position: sticky; top: 12px;
+        float: left; width: 42%; padding-right: 18px;
+        position: -webkit-sticky; position: sticky; top: 10px;
       }
       .chapters-col { float: left; width: 58%; }
       .detail h2 { margin-top: 4px; }
-      .offline { margin-left: 0; margin-right: 0; }
     }
   </style>
 </head>
@@ -262,14 +425,27 @@
   <div class="topbar" id="topbar">
     <button class="back" id="backBtn" type="button">&#8592; Library</button>
     <span class="title" id="topTitle">StorySprout</span>
+    <div class="top-actions" id="topActions">
+      <button class="topbtn" id="offlineToggleBtn" type="button">&#9992; Offline</button>
+      <button class="topbtn" id="syncBtn" type="button">&#8635; Sync</button>
+    </div>
   </div>
 
   <div class="wrap">
-    <div class="note">Simplified player for older devices.</div>
+    <div class="crios-tip" id="criosTip">
+      <strong>Use Safari on this iPad:</strong> Chrome on iOS 9 cannot save large offline audiobooks and lags more due to memory limits. Open this link in <strong>Safari</strong>, download a few books, and tap <strong>Share &rarr; Add to Home Screen</strong>!
+    </div>
+    <div class="net-banner" id="netBanner"></div>
+
     <div id="libraryView">
       <div class="continue" id="continueCard"></div>
       <div class="searchrow" id="searchRow" style="display:none">
-        <input class="search" id="searchBox" type="search" placeholder="Search books&hellip;" autocomplete="off" autocorrect="off" autocapitalize="none">
+        <input class="search" id="searchBox" type="search" placeholder="Search books or series..." autocomplete="off" autocorrect="off" autocapitalize="none">
+      </div>
+      <div class="filterrow" id="filterRow" style="display:none">
+        <button class="fpill on" id="filterAllBtn" type="button">All Books</button>
+        <button class="fpill" id="filterOfflineBtn" type="button">&#10003; Downloaded (0)</button>
+        <button class="fpill" id="liteToggleBtn" type="button">&#9889; Fast Covers</button>
       </div>
       <div class="spin" id="status">Loading your library&hellip;</div>
       <div class="books" id="books"></div>
@@ -282,6 +458,33 @@
   <script>
   (function () {
     var API = 'https://www.googleapis.com/drive/v3/files';
+    var CATALOG_KEY = 'ss_legacy_catalog_v2';
+    var CFG_KEY = 'ss_legacy_cfg';
+    var DL_INDEX_KEY = 'ss_legacy_dl_idx_v1';
+    var OFFLINE_MODE_KEY = 'ss_legacy_offline_mode';
+    var LITE_COVERS_KEY = 'ss_legacy_lite_covers';
+    var MAX_CHAPTER_BYTES = 65 * 1024 * 1024; // 65 MB single-chapter cap for 512MB-1GB iPads
+    var MAX_DATA_URL_BYTES = 38 * 1024 * 1024;
+
+    var PALETTE = ['#e17055', '#0984e3', '#00b894', '#6c5ce7', '#d63031', '#e84393', '#00cec9', '#fdcb6e'];
+    function colorForTitle(t) {
+      var s = String(t || '');
+      var h = 0;
+      for (var i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+      if (h < 0) h = -h;
+      return PALETTE[h % PALETTE.length];
+    }
+
+    // Auto-swap HTML5 Application Cache updates cleanly in background
+    if (window.applicationCache) {
+      try {
+        window.applicationCache.addEventListener('updateready', function () {
+          if (window.applicationCache.status === window.applicationCache.UPDATEREADY) {
+            try { window.applicationCache.swapCache(); } catch (e) {}
+          }
+        }, false);
+      } catch (e) {}
+    }
 
     function qparam(name) {
       var m = location.search.match(new RegExp('[?&]' + name + '=([^&]*)'));
@@ -291,17 +494,57 @@
     var apiKey = qparam('k');
     var folderId = qparam('f');
 
+    // Persist config in localStorage and normalize URL to clean /legacy.html for AppCache!
+    try {
+      if (apiKey && folderId && apiKey.indexOf('VITE_') === -1) {
+        localStorage.setItem(CFG_KEY, JSON.stringify({ k: apiKey, f: folderId }));
+        if (window.history && window.history.replaceState && location.search) {
+          window.history.replaceState(null, '', '/legacy.html');
+        }
+      } else {
+        var savedCfg = JSON.parse(localStorage.getItem(CFG_KEY) || 'null');
+        if (savedCfg) {
+          if (!apiKey) apiKey = savedCfg.k || '';
+          if (!folderId) folderId = savedCfg.f || '';
+        }
+      }
+    } catch (e) {}
+
     var statusEl = document.getElementById('status');
     var booksEl = document.getElementById('books');
     var libraryView = document.getElementById('libraryView');
     var detailView = document.getElementById('detailView');
     var topbar = document.getElementById('topbar');
     var backBtn = document.getElementById('backBtn');
+    var topActions = document.getElementById('topActions');
+    var syncBtn = document.getElementById('syncBtn');
+    var offlineToggleBtn = document.getElementById('offlineToggleBtn');
     var topTitle = document.getElementById('topTitle');
+    var criosTip = document.getElementById('criosTip');
+    var netBanner = document.getElementById('netBanner');
+    var filterAllBtn = document.getElementById('filterAllBtn');
+    var filterOfflineBtn = document.getElementById('filterOfflineBtn');
+    var liteToggleBtn = document.getElementById('liteToggleBtn');
+
+    var ua = navigator.userAgent || '';
+    if (ua.indexOf('CriOS') !== -1 && criosTip) {
+      criosTip.style.display = 'block';
+    }
+
+    var manualOfflineMode = false;
+    var liteCoversMode = false;
+    try {
+      manualOfflineMode = localStorage.getItem(OFFLINE_MODE_KEY) === '1';
+      liteCoversMode = localStorage.getItem(LITE_COVERS_KEY) === '1';
+    } catch (e) {}
+
+    function isOfflineActive() {
+      return manualOfflineMode || !navigator.onLine;
+    }
 
     if (!apiKey || !folderId) {
       statusEl.className = 'spin err';
-      statusEl.innerHTML = 'Library not configured. Please open StorySprout from the main link on this device.';
+      statusEl.innerHTML = 'Library not configured yet. Open StorySprout from the main link once while connected to Wi-Fi.';
       return;
     }
 
@@ -309,11 +552,344 @@
       return API + '/' + id + '?alt=media&key=' + encodeURIComponent(apiKey) + '&acknowledgeAbuse=true';
     }
 
-    // Natural sort so "Chapter 2" comes before "Chapter 10".
+    function fmtBytes(bytes) {
+      var n = Number(bytes);
+      if (!n || isNaN(n) || n <= 0) return '';
+      if (n < 1024 * 1024) return Math.max(1, Math.round(n / 1024)) + ' KB';
+      return (Math.round((n / (1024 * 1024)) * 10) / 10) + ' MB';
+    }
+
+    function guessMime(name, fallback) {
+      if (fallback && fallback.indexOf('audio/') === 0) return fallback;
+      var lower = String(name || '').toLowerCase();
+      if (lower.indexOf('.m4a') !== -1 || lower.indexOf('.m4b') !== -1 || lower.indexOf('.mp4') !== -1) return 'audio/mp4';
+      if (lower.indexOf('.aac') !== -1) return 'audio/aac';
+      if (lower.indexOf('.wav') !== -1) return 'audio/wav';
+      if (lower.indexOf('.ogg') !== -1) return 'audio/ogg';
+      return 'audio/mpeg';
+    }
+
+    // =========================================================================
+    // IndexedDB Offline Storage (Chapters as ArrayBuffers + 12KB Cover Thumbs)
+    // =========================================================================
+    var idbInstance = null;
+    var dlIndex = {};
+    var memThumbs = {}; // bookId -> small data:image/jpeg;base64,... (~12 KB)
+
+    try {
+      dlIndex = JSON.parse(localStorage.getItem(DL_INDEX_KEY) || '{}') || {};
+    } catch (e) { dlIndex = {}; }
+
+    function persistDlIndex() {
+      try { localStorage.setItem(DL_INDEX_KEY, JSON.stringify(dlIndex)); } catch (e) {}
+    }
+
+    function openOfflineDB(cb) {
+      if (idbInstance) { cb(null, idbInstance); return; }
+      var IDB = window.indexedDB || window.webkitIndexedDB;
+      if (!IDB) {
+        cb(new Error('Offline storage is unavailable in this browser. Please use Safari.'));
+        return;
+      }
+      try {
+        var req = IDB.open('StorySproutLegacyDB', 1);
+        req.onupgradeneeded = function (e) {
+          var db = e.target.result;
+          if (!db.objectStoreNames.contains('audio_meta')) db.createObjectStore('audio_meta');
+          if (!db.objectStoreNames.contains('audio_data')) db.createObjectStore('audio_data');
+        };
+        req.onsuccess = function (e) {
+          idbInstance = e.target.result;
+          cb(null, idbInstance);
+        };
+        req.onerror = function () {
+          cb(new Error('Cannot open iPad storage. Make sure Safari Private Browsing is off.'));
+        };
+      } catch (err) {
+        cb(err);
+      }
+    }
+
+    function syncDlIndexFromDB(done) {
+      openOfflineDB(function (err, db) {
+        if (err || !db) { if (done) done(); return; }
+        try {
+          var tx = db.transaction(['audio_meta'], 'readonly');
+          var store = tx.objectStore('audio_meta');
+          var fresh = {};
+          var cursorReq = store.openCursor();
+          cursorReq.onsuccess = function (e) {
+            var cursor = e.target.result;
+            if (cursor) {
+              var val = cursor.value;
+              var key = String(cursor.key);
+              if (val && key.indexOf('cover_') !== 0 && key.indexOf('thumb_') !== 0) {
+                fresh[key] = { bookId: val.bookId, size: val.size || 0, mime: val.mime || 'audio/mpeg' };
+              }
+              cursor.continue();
+            }
+          };
+          tx.oncomplete = function () {
+            dlIndex = fresh;
+            persistDlIndex();
+            if (done) done();
+          };
+          tx.onerror = function () { if (done) done(); };
+        } catch (ex) {
+          if (done) done();
+        }
+      });
+    }
+
+    function saveOfflineItem(key, meta, payload, cb) {
+      openOfflineDB(function (err, db) {
+        if (err) { cb(err); return; }
+        try {
+          var tx = db.transaction(['audio_meta', 'audio_data'], 'readwrite');
+          tx.objectStore('audio_meta').put(meta, key);
+          tx.objectStore('audio_data').put(payload, key);
+          tx.oncomplete = function () {
+            if (key.indexOf('cover_') !== 0 && key.indexOf('thumb_') !== 0) {
+              dlIndex[key] = { bookId: meta.bookId, size: meta.size || 0, mime: meta.mime || 'audio/mpeg' };
+              persistDlIndex();
+            }
+            cb(null);
+          };
+          tx.onerror = function () {
+            var txErr = tx.error ? (tx.error.name + ': ' + tx.error.message) : 'iPad storage full or blocked';
+            cb(new Error(txErr));
+          };
+          tx.onabort = function () {
+            var abErr = tx.error ? (tx.error.name + ': ' + tx.error.message) : 'Storage write aborted (check free space on iPad)';
+            cb(new Error(abErr));
+          };
+        } catch (ex) {
+          cb(ex);
+        }
+      });
+    }
+
+    function getOfflineItem(key, cb) {
+      openOfflineDB(function (err, db) {
+        if (err) { cb(err); return; }
+        try {
+          var tx = db.transaction(['audio_meta', 'audio_data'], 'readonly');
+          var metaReq = tx.objectStore('audio_meta').get(key);
+          var dataReq = tx.objectStore('audio_data').get(key);
+          var metaVal = null, dataVal = null;
+          metaReq.onsuccess = function () { metaVal = metaReq.result; };
+          dataReq.onsuccess = function () { dataVal = dataReq.result; };
+          tx.oncomplete = function () {
+            if (dataVal) cb(null, { meta: metaVal || {}, buffer: dataVal });
+            else cb(null, null);
+          };
+          tx.onerror = function () { cb(tx.error || new Error('Read failed')); };
+        } catch (ex) {
+          cb(ex);
+        }
+      });
+    }
+
+    function deleteOfflineItem(key, cb) {
+      openOfflineDB(function (err, db) {
+        if (err) { if (cb) cb(err); return; }
+        try {
+          var tx = db.transaction(['audio_meta', 'audio_data'], 'readwrite');
+          tx.objectStore('audio_meta').delete(key);
+          tx.objectStore('audio_data').delete(key);
+          tx.oncomplete = function () {
+            delete dlIndex[key];
+            persistDlIndex();
+            if (cb) cb(null);
+          };
+          tx.onerror = function () { if (cb) cb(tx.error); };
+        } catch (ex) {
+          if (cb) cb(ex);
+        }
+      });
+    }
+
+    function isChapterSaved(chapterId) {
+      return !!dlIndex[chapterId];
+    }
+
+    function getBookSavedStats(b) {
+      var savedCount = 0;
+      var savedBytes = 0;
+      var totalBytes = 0;
+      var chs = b.chapters || [];
+      for (var i = 0; i < chs.length; i++) {
+        var ch = chs[i];
+        if (ch.size) totalBytes += Number(ch.size);
+        if (dlIndex[ch.id]) {
+          savedCount++;
+          savedBytes += Number(dlIndex[ch.id].size || ch.size || 0);
+        }
+      }
+      return {
+        savedCount: savedCount,
+        totalCount: chs.length,
+        allSaved: chs.length > 0 && savedCount === chs.length,
+        savedBytes: savedBytes,
+        totalBytes: totalBytes
+      };
+    }
+
+    function countDownloadedBooks() {
+      var n = 0;
+      for (var i = 0; i < books.length; i++) {
+        if (getBookSavedStats(books[i]).savedCount > 0) n++;
+      }
+      return n;
+    }
+
+    function arrayBufferToDataUrl(buffer, mime) {
+      var bytes = new Uint8Array(buffer);
+      var len = bytes.byteLength;
+      var chunkSize = 0x8000;
+      var parts = [];
+      for (var i = 0; i < len; i += chunkSize) {
+        var sub = bytes.subarray(i, Math.min(i + chunkSize, len));
+        parts.push(String.fromCharCode.apply(null, sub));
+      }
+      return 'data:' + (mime || 'audio/mpeg') + ';base64,' + window.btoa(parts.join(''));
+    }
+
+    // =========================================================================
+    // Low-RAM Thumbnail Compressor (shrinks 3MB covers -> 12KB cached JPEG!)
+    // Throttled to 2 concurrent decodes so old iPad CPUs never stutter!
+    // =========================================================================
+    var thumbCanvas = null;
+    var imgQueue = [];
+    var activeImgJobs = 0;
+
+    function replaceWithTitleCard(img, title) {
+      if (!img || !img.parentNode) return;
+      var ph = document.createElement('span');
+      ph.className = img.id === 'detailHeroImg' ? 'ph2' : 'ph';
+      ph.style.background = colorForTitle(title);
+      ph.appendChild(document.createTextNode(title || 'Book'));
+      img.parentNode.replaceChild(ph, img);
+    }
+
+    function pumpImgQueue() {
+      while (activeImgJobs < 2 && imgQueue.length > 0) {
+        var job = imgQueue.shift();
+        runThumbJob(job);
+      }
+    }
+
+    function runThumbJob(job) {
+      var imgEl = job.img;
+      var bid = job.bookId;
+      var remoteSrc = job.src;
+      var title = job.title;
+
+      if (!imgEl || !imgEl.parentNode) { pumpImgQueue(); return; }
+      if (liteCoversMode) {
+        replaceWithTitleCard(imgEl, title);
+        pumpImgQueue();
+        return;
+      }
+      if (memThumbs[bid]) {
+        imgEl.src = memThumbs[bid];
+        pumpImgQueue();
+        return;
+      }
+
+      activeImgJobs++;
+      getOfflineItem('thumb_' + bid, function (err, rec) {
+        if (!err && rec && typeof rec.buffer === 'string' && rec.buffer.indexOf('data:image') === 0) {
+          memThumbs[bid] = rec.buffer;
+          imgEl.src = rec.buffer;
+          activeImgJobs--;
+          pumpImgQueue();
+          return;
+        }
+        if (isOfflineActive()) {
+          replaceWithTitleCard(imgEl, title);
+          activeImgJobs--;
+          pumpImgQueue();
+          return;
+        }
+
+        // Download & downscale once to 160x214 JPEG (~12 KB) to free 99% of bitmap RAM
+        var raw = new Image();
+        var finished = false;
+        var timer = setTimeout(function () {
+          if (finished) return;
+          finished = true;
+          raw.onload = raw.onerror = null;
+          try { raw.src = ''; } catch (e) {}
+          replaceWithTitleCard(imgEl, title);
+          activeImgJobs--;
+          pumpImgQueue();
+        }, 12000);
+
+        raw.crossOrigin = 'anonymous';
+        raw.onload = function () {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          try {
+            if (!thumbCanvas) {
+              thumbCanvas = document.createElement('canvas');
+              thumbCanvas.width = 160;
+              thumbCanvas.height = 214;
+            }
+            var ctx = thumbCanvas.getContext('2d');
+            ctx.fillStyle = '#dfe6e9';
+            ctx.fillRect(0, 0, 160, 214);
+            ctx.drawImage(raw, 0, 0, 160, 214);
+            var smallUrl = thumbCanvas.toDataURL('image/jpeg', 0.68);
+            raw.src = ''; // release multi-MB image immediately
+            if (smallUrl && smallUrl.length < 120000) {
+              memThumbs[bid] = smallUrl;
+              imgEl.src = smallUrl;
+              saveOfflineItem('thumb_' + bid, { id: 'thumb_' + bid, bookId: bid, size: smallUrl.length }, smallUrl, function () {});
+            } else {
+              imgEl.src = remoteSrc;
+            }
+          } catch (canvasErr) {
+            raw.src = '';
+            imgEl.onerror = function () { replaceWithTitleCard(imgEl, title); };
+            imgEl.src = remoteSrc;
+          }
+          activeImgJobs--;
+          pumpImgQueue();
+        };
+        raw.onerror = function () {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          replaceWithTitleCard(imgEl, title);
+          activeImgJobs--;
+          pumpImgQueue();
+        };
+        raw.src = remoteSrc;
+      });
+    }
+
+    function enqueueCover(imgEl, bookId, remoteSrc, title) {
+      if (liteCoversMode || !remoteSrc) {
+        replaceWithTitleCard(imgEl, title);
+        return;
+      }
+      if (memThumbs[bookId]) {
+        imgEl.src = memThumbs[bookId];
+        return;
+      }
+      imgQueue.push({ img: imgEl, bookId: bookId, src: remoteSrc, title: title });
+      pumpImgQueue();
+    }
+
+    // =========================================================================
+    // Google Drive Sync & Instant LocalStorage Catalog
+    // =========================================================================
     function naturalCompare(a, b) {
       var ax = [], bx = [];
-      a.replace(/(\d+)|(\D+)/g, function (_, n, s) { ax.push([n || Infinity, s || '']); });
-      b.replace(/(\d+)|(\D+)/g, function (_, n, s) { bx.push([n || Infinity, s || '']); });
+      String(a || '').replace(/(\d+)|(\D+)/g, function (_, n, s) { ax.push([n || Infinity, s || '']); });
+      String(b || '').replace(/(\d+)|(\D+)/g, function (_, n, s) { bx.push([n || Infinity, s || '']); });
       while (ax.length && bx.length) {
         var an = ax.shift(), bn = bx.shift();
         var c = (an[0] - bn[0]) || (an[1] < bn[1] ? -1 : an[1] > bn[1] ? 1 : 0);
@@ -324,19 +900,27 @@
 
     function startsWith(s, p) { return s && s.lastIndexOf(p, 0) === 0; }
 
-    function xhrJSON(url, ok, fail) {
+    function xhrJSON(url, ok, fail, attempt) {
+      var tries = attempt || 0;
       var x = new XMLHttpRequest();
       x.open('GET', url, true);
+      x.timeout = 18000;
       x.onreadystatechange = function () {
         if (x.readyState !== 4) return;
         if (x.status >= 200 && x.status < 300) {
           try { ok(JSON.parse(x.responseText)); }
           catch (e) { fail(e); }
+        } else if ((x.status === 429 || x.status >= 500 || x.status === 0) && tries < 2) {
+          setTimeout(function () { xhrJSON(url, ok, fail, tries + 1); }, 800 * (tries + 1));
         } else {
           fail(new Error('HTTP ' + x.status));
         }
       };
-      x.onerror = function () { fail(new Error('network')); };
+      x.onerror = function () {
+        if (tries < 2) setTimeout(function () { xhrJSON(url, ok, fail, tries + 1); }, 800 * (tries + 1));
+        else fail(new Error('network'));
+      };
+      x.ontimeout = x.onerror;
       x.send();
     }
 
@@ -345,8 +929,8 @@
             + " or mimeType contains 'audio/' or mimeType contains 'image/') and trashed=false";
       var url = API + '?q=' + encodeURIComponent(q)
               + '&key=' + encodeURIComponent(apiKey)
-              + '&fields=' + encodeURIComponent('files(id,name,mimeType)')
-              + '&orderBy=name';
+              + '&fields=' + encodeURIComponent('files(id,name,mimeType,size)')
+              + '&pageSize=500&orderBy=name';
       xhrJSON(url, function (data) {
         var files = data.files || [];
         var audio = [], images = [], folders = [];
@@ -365,84 +949,231 @@
     function buildBook(folder, contents, seriesName) {
       var chapters = [];
       for (var i = 0; i < contents.audio.length; i++) {
-        chapters.push({ id: contents.audio[i].id, name: contents.audio[i].name, url: mediaUrl(contents.audio[i].id) });
+        var af = contents.audio[i];
+        chapters.push({
+          id: af.id,
+          name: af.name,
+          mime: af.mimeType || 'audio/mpeg',
+          size: af.size ? Number(af.size) : 0,
+          url: mediaUrl(af.id)
+        });
       }
+      var coverImg = contents.images.length ? contents.images[0] : null;
       return {
         id: folder.id,
         title: folder.name,
         series: seriesName || null,
-        cover: contents.images.length ? mediaUrl(contents.images[0].id) : null,
+        coverId: coverImg ? coverImg.id : null,
+        coverSize: coverImg && coverImg.size ? Number(coverImg.size) : 0,
+        cover: coverImg ? mediaUrl(coverImg.id) : null,
         chapters: chapters
       };
     }
 
     var books = [];
+    var isSyncing = false;
+    var onlyOfflineFilter = isOfflineActive();
 
-    function loadLibrary() {
+    function loadCachedCatalog() {
+      try {
+        var raw = localStorage.getItem(CATALOG_KEY);
+        if (!raw) return null;
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.books && parsed.books.length) return parsed;
+      } catch (e) {}
+      return null;
+    }
+
+    function saveCachedCatalog(list) {
+      try {
+        localStorage.setItem(CATALOG_KEY, JSON.stringify({
+          savedAt: (new Date()).getTime(),
+          books: list
+        }));
+      } catch (e) {}
+    }
+
+    function mapLimit(items, limit, worker, allDone) {
+      var results = new Array(items.length);
+      var nextIdx = 0, active = 0, finished = 0;
+      if (!items.length) { allDone(results); return; }
+      function launch() {
+        while (active < limit && nextIdx < items.length) {
+          (function (idx) {
+            active++;
+            worker(items[idx], idx, function (res) {
+              results[idx] = res;
+              active--;
+              finished++;
+              if (finished >= items.length) allDone(results);
+              else launch();
+            });
+          })(nextIdx++);
+        }
+      }
+      launch();
+    }
+
+    function syncFromDrive(isBackground) {
+      if (isSyncing || isOfflineActive()) return;
+      isSyncing = true;
+      if (syncBtn) {
+        syncBtn.disabled = true;
+        syncBtn.innerHTML = 'Syncing&hellip;';
+      }
+      if (!isBackground && !books.length) {
+        statusEl.style.display = 'block';
+        statusEl.className = 'spin';
+        statusEl.innerHTML = 'Syncing your library from Google Drive (first time only)&hellip;';
+      }
+
       listFolder(folderId, function (err, root) {
-        if (err) { showError(); return; }
-        var subs = root.folders;
-        var i = 0;
+        if (err) {
+          isSyncing = false;
+          if (syncBtn) { syncBtn.disabled = false; syncBtn.innerHTML = '&#8635; Sync'; }
+          if (!books.length) showError();
+          return;
+        }
 
-        function nextRoot() {
-          if (i >= subs.length) { renderLibrary(); return; }
-          var item = subs[i];
+        var subs = root.folders || [];
+        mapLimit(subs, 4, function (item, idx, doneItem) {
           listFolder(item.id, function (err2, contents) {
-            if (err2) { i++; nextRoot(); return; }
+            if (err2 || !contents) { doneItem([]); return; }
             if (contents.audio.length) {
-              books.push(buildBook(item, contents, null));
-              i++; nextRoot();
+              doneItem([buildBook(item, contents, null)]);
             } else if (contents.folders.length) {
               var seriesName = item.name;
-              var seriesCover = contents.images.length ? mediaUrl(contents.images[0].id) : null;
-              var subFolders = contents.folders;
-              var j = 0;
-              function nextSub() {
-                if (j >= subFolders.length) { i++; nextRoot(); return; }
-                var sb = subFolders[j];
+              var seriesCoverImg = contents.images.length ? contents.images[0] : null;
+              var seriesCover = seriesCoverImg ? mediaUrl(seriesCoverImg.id) : null;
+              mapLimit(contents.folders, 4, function (sb, j, doneSub) {
                 listFolder(sb.id, function (err3, sc) {
-                  if (!err3 && sc.audio.length) {
+                  if (!err3 && sc && sc.audio.length) {
                     var b = buildBook(sb, sc, seriesName);
-                    if (!b.cover && seriesCover) b.cover = seriesCover;
-                    books.push(b);
+                    if (!b.cover && seriesCover) {
+                      b.cover = seriesCover;
+                      b.coverId = seriesCoverImg ? seriesCoverImg.id : null;
+                    }
+                    doneSub(b);
+                  } else {
+                    doneSub(null);
                   }
-                  j++; nextSub();
                 });
-              }
-              nextSub();
+              }, function (subResults) {
+                var valid = [];
+                for (var k = 0; k < subResults.length; k++) {
+                  if (subResults[k]) valid.push(subResults[k]);
+                }
+                doneItem(valid);
+              });
             } else {
-              i++; nextRoot();
+              doneItem([]);
             }
           });
-        }
-        nextRoot();
+        }, function (nestedLists) {
+          var freshBooks = [];
+          for (var i = 0; i < nestedLists.length; i++) {
+            var arr = nestedLists[i] || [];
+            for (var j = 0; j < arr.length; j++) freshBooks.push(arr[j]);
+          }
+          isSyncing = false;
+          if (syncBtn) { syncBtn.disabled = false; syncBtn.innerHTML = '&#8635; Sync'; }
+
+          if (freshBooks.length > 0 || !books.length) {
+            books = freshBooks;
+            if (freshBooks.length > 0) saveCachedCatalog(freshBooks);
+            if (!current) renderLibrary();
+          }
+        });
       });
     }
 
     function showError() {
+      statusEl.style.display = 'block';
       statusEl.className = 'spin err';
-      statusEl.innerHTML = 'Could not load the library. Please check the connection.'
+      statusEl.innerHTML = 'Could not reach Google Drive. Connect to Wi-Fi once to sync your catalog, then download favorite books for 100% offline play.'
         + '<br><button class="retry" type="button" id="retryBtn">Try again</button>';
       var rb = document.getElementById('retryBtn');
-      if (rb) rb.onclick = function () {
-        statusEl.className = 'spin';
-        statusEl.innerHTML = 'Loading your library&hellip;';
-        books = [];
-        loadLibrary();
+      if (rb) rb.onclick = function () { syncFromDrive(false); };
+    }
+
+    // ---- Top-bar Offline Mode & Sync buttons ----
+    function refreshOfflineModeUI() {
+      var off = isOfflineActive();
+      if (topbar) {
+        var base = current ? 'topbar has-back' : 'topbar';
+        topbar.className = off ? (base + ' offline-on') : base;
+      }
+      if (offlineToggleBtn) {
+        offlineToggleBtn.className = off ? 'topbtn active' : 'topbtn';
+        offlineToggleBtn.innerHTML = off ? '&#9992; Offline: ON' : '&#9992; Offline';
+      }
+      if (syncBtn) {
+        syncBtn.style.display = (!current && !off) ? 'inline-block' : 'none';
+      }
+      if (netBanner) {
+        if (off) {
+          netBanner.style.display = 'block';
+          netBanner.innerHTML = !navigator.onLine
+            ? '&#9992; iPad Wi-Fi is OFF — Running 100% offline from iPad storage!'
+            : '&#9992; Offline Mode is ON (zero network lag). Tap "Offline: ON" in the top bar anytime to go back online and download more books.';
+        } else {
+          netBanner.style.display = 'none';
+        }
+      }
+    }
+
+    if (offlineToggleBtn) {
+      offlineToggleBtn.onclick = function () {
+        if (!navigator.onLine && manualOfflineMode) {
+          manualOfflineMode = false;
+          try { localStorage.setItem(OFFLINE_MODE_KEY, '0'); } catch (e) {}
+          refreshOfflineModeUI();
+          return;
+        }
+        manualOfflineMode = !manualOfflineMode;
+        try { localStorage.setItem(OFFLINE_MODE_KEY, manualOfflineMode ? '1' : '0'); } catch (e) {}
+        if (manualOfflineMode) {
+          imgQueue = [];
+          if (countDownloadedBooks() > 0) onlyOfflineFilter = true;
+        } else {
+          onlyOfflineFilter = false;
+        }
+        refreshOfflineModeUI();
+        if (current) {
+          renderOfflinePanel();
+          renderChapters();
+        } else {
+          updateFilterButtons();
+          applyFilter(searchBox ? searchBox.value : '');
+        }
+      };
+    }
+
+    if (syncBtn) {
+      syncBtn.onclick = function () {
+        if (isOfflineActive()) return;
+        syncFromDrive(false);
+      };
+    }
+
+    if (liteToggleBtn) {
+      liteToggleBtn.onclick = function () {
+        liteCoversMode = !liteCoversMode;
+        try { localStorage.setItem(LITE_COVERS_KEY, liteCoversMode ? '1' : '0'); } catch (e) {}
+        imgQueue = [];
+        renderLibrary();
       };
     }
 
     function esc(s) {
-      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
-    // Fraction (0..1) of a book completed, plus a "finished" flag.
     function bookProgress(b) {
       if (isFinished(b.id)) return 1;
       var prog = loadProgress()[b.id];
       var total = b.chapters.length || 1;
       if (!prog || typeof prog.c !== 'number') return 0;
-      // Count completed chapters as whole units; the current one is partial.
       return Math.min(1, prog.c / total);
     }
 
@@ -452,29 +1183,87 @@
       var badge = '';
       if (done) badge = '<span class="badge done">&#10003; Done</span>';
       else if (pct > 0) badge = '<span class="badge">' + pct + '%</span>';
+
+      var stats = getBookSavedStats(b);
+      var dlBadge = '';
+      if (stats.allSaved) {
+        dlBadge = '<span class="dlbadge">&#10003; Offline</span>';
+      } else if (stats.savedCount > 0) {
+        dlBadge = '<span class="dlbadge part">&#10003; ' + stats.savedCount + '/' + stats.totalCount + '</span>';
+      }
+
       var bar = (pct > 0)
         ? '<span class="pbar' + (done ? ' done' : '') + '"><i style="width:' + pct + '%"></i></span>'
         : '';
-      var inner = b.cover
-        ? '<img alt="" data-src="' + b.cover + '">'
-        : '<span class="ph">' + esc(b.title) + '</span>';
-      return badge + inner + bar;
+
+      var inner;
+      if (liteCoversMode || !b.cover) {
+        inner = '<span class="ph" style="background:' + colorForTitle(b.title) + '">' + esc(b.title) + '</span>';
+      } else if (memThumbs[b.id]) {
+        inner = '<img alt="" src="' + memThumbs[b.id] + '">';
+      } else {
+        inner = '<img alt="" data-bookid="' + esc(b.id) + '" data-title="' + esc(b.title) + '" data-src="' + esc(b.cover) + '">';
+      }
+      return dlBadge + badge + inner + bar;
+    }
+
+    function updateFilterButtons() {
+      var dlCount = countDownloadedBooks();
+      var fr = document.getElementById('filterRow');
+      if (fr) fr.style.display = books.length ? 'block' : 'none';
+      if (filterOfflineBtn) {
+        filterOfflineBtn.innerHTML = '&#10003; Downloaded (' + dlCount + ')';
+        filterOfflineBtn.className = onlyOfflineFilter ? 'fpill on' : 'fpill';
+      }
+      if (filterAllBtn) {
+        filterAllBtn.className = !onlyOfflineFilter ? 'fpill on' : 'fpill';
+      }
+      if (liteToggleBtn) {
+        liteToggleBtn.className = liteCoversMode ? 'fpill lite-on' : 'fpill';
+        liteToggleBtn.innerHTML = liteCoversMode ? '&#9889; Covers: Hidden' : '&#9889; Hide Covers';
+      }
+    }
+
+    if (filterAllBtn) {
+      filterAllBtn.onclick = function () {
+        onlyOfflineFilter = false;
+        updateFilterButtons();
+        applyFilter(searchBox ? searchBox.value : '');
+      };
+    }
+    if (filterOfflineBtn) {
+      filterOfflineBtn.onclick = function () {
+        onlyOfflineFilter = true;
+        updateFilterButtons();
+        applyFilter(searchBox ? searchBox.value : '');
+      };
     }
 
     function renderLibrary() {
+      imgQueue = [];
+      refreshOfflineModeUI();
       if (!books.length) {
-        statusEl.innerHTML = 'No books found yet. Ask a grown-up to add some.';
+        statusEl.style.display = 'block';
+        statusEl.innerHTML = isOfflineActive()
+          ? 'Turn off Offline Mode once while on Wi-Fi to load your library catalog.'
+          : 'No books found yet. Tap Sync to load from Google Drive.';
         return;
       }
       statusEl.style.display = 'none';
       var sr = document.getElementById('searchRow');
-      if (sr && books.length > 4) sr.style.display = 'block';
+      if (sr && books.length > 3) sr.style.display = 'block';
+      if (isOfflineActive() && countDownloadedBooks() === 0) {
+        onlyOfflineFilter = false;
+      }
+      updateFilterButtons();
+
       var html = '';
       for (var i = 0; i < books.length; i++) {
         var b = books[i];
         var series = b.series ? '<div class="series">' + esc(b.series) + '</div>' : '';
         var hay = (b.title + ' ' + (b.series || '')).toLowerCase();
-        html += '<div class="card" data-i="' + i + '" data-hay="' + esc(hay) + '">'
+        var hasDl = getBookSavedStats(b).savedCount > 0 ? '1' : '0';
+        html += '<div class="card" data-i="' + i + '" data-hay="' + esc(hay) + '" data-dl="' + hasDl + '">'
               + '<span class="cover">' + coverInner(b) + '</span>'
               + '<div class="label">' + esc(b.title) + series + '</div></div>';
       }
@@ -483,21 +1272,22 @@
       for (var c = 0; c < cards.length; c++) {
         cards[c].onclick = function () { openBook(parseInt(this.getAttribute('data-i'), 10)); };
       }
-      lazyLoadCovers();
+      applyFilter(searchBox ? searchBox.value : '');
       renderContinue();
     }
 
-    // ---- Lazy-load cover images (no IntersectionObserver on iOS 9) ----
     function lazyLoadCovers() {
+      if (liteCoversMode) return;
       var imgs = booksEl.getElementsByTagName('img');
       var vh = window.innerHeight || document.documentElement.clientHeight;
       for (var i = 0; i < imgs.length; i++) {
         var img = imgs[i];
-        if (img.getAttribute('data-src') && img.parentNode.offsetParent !== null) {
+        var src = img.getAttribute('data-src');
+        if (src && img.parentNode && img.parentNode.offsetParent !== null) {
           var rect = img.getBoundingClientRect();
-          if (rect.top < vh + 300 && rect.bottom > -300) {
-            img.src = img.getAttribute('data-src');
+          if (rect.top < vh + 240 && rect.bottom > -240) {
             img.removeAttribute('data-src');
+            enqueueCover(img, img.getAttribute('data-bookid'), src, img.getAttribute('data-title'));
           }
         }
       }
@@ -505,18 +1295,30 @@
     var lazyTick = null;
     function scheduleLazy() {
       if (lazyTick) return;
-      lazyTick = setTimeout(function () { lazyTick = null; lazyLoadCovers(); }, 150);
+      lazyTick = setTimeout(function () { lazyTick = null; lazyLoadCovers(); }, 180);
     }
     window.addEventListener('scroll', scheduleLazy);
     window.addEventListener('resize', scheduleLazy);
 
-    // ---- Search / filter ----
     function applyFilter(q) {
       q = (q || '').toLowerCase().replace(/^\s+|\s+$/g, '');
       var cards = booksEl.getElementsByClassName('card');
+      var visibleCount = 0;
       for (var i = 0; i < cards.length; i++) {
         var hay = cards[i].getAttribute('data-hay') || '';
-        cards[i].style.display = (!q || hay.indexOf(q) !== -1) ? 'inline-block' : 'none';
+        var hasDl = cards[i].getAttribute('data-dl') === '1';
+        var show = (!q || hay.indexOf(q) !== -1) && (!onlyOfflineFilter || hasDl);
+        cards[i].style.display = show ? 'inline-block' : 'none';
+        if (show) visibleCount++;
+      }
+      if (books.length > 0 && visibleCount === 0) {
+        statusEl.style.display = 'block';
+        statusEl.className = 'spin';
+        statusEl.innerHTML = onlyOfflineFilter
+          ? 'No books saved offline yet! Tap "All Books", open a favorite book while on Wi-Fi, and tap "Save Book Offline".'
+          : 'No matching books found.';
+      } else if (books.length > 0) {
+        statusEl.style.display = 'none';
       }
       lazyLoadCovers();
     }
@@ -533,15 +1335,22 @@
       var idx = lastId ? bookIndexById(lastId) : -1;
       if (idx < 0) { card.style.display = 'none'; return; }
       var b = books[idx];
+      var stats = getBookSavedStats(b);
+      if (isOfflineActive() && stats.savedCount === 0) {
+        card.style.display = 'none';
+        return;
+      }
       var prog = loadProgress()[b.id];
       var chIdx = (prog && typeof prog.c === 'number') ? prog.c : 0;
       var chName = (b.chapters[chIdx] && b.chapters[chIdx].name) || '';
-      var cover = b.cover
-        ? '<span class="cont-cover"><img src="' + b.cover + '" alt=""></span>'
-        : '<span class="cont-cover"></span>';
-      card.innerHTML = cover
+      var offTag = stats.allSaved ? ' &bull; &#10003; Offline' : '';
+      var initial = esc((b.title || 'B').charAt(0).toUpperCase());
+      var coverHtml = (!liteCoversMode && memThumbs[b.id])
+        ? '<span class="cont-cover"><img src="' + memThumbs[b.id] + '" alt=""></span>'
+        : '<span class="cont-cover" style="background:' + colorForTitle(b.title) + ';color:#fff">' + initial + '</span>';
+      card.innerHTML = coverHtml
         + '<div class="cont-txt">'
-        +   '<div class="cont-k">&#9658; Continue listening</div>'
+        +   '<div class="cont-k">&#9658; Continue listening' + offTag + '</div>'
         +   '<div class="cont-t">' + esc(b.title) + '</div>'
         +   '<div class="cont-s">' + esc(chName) + '</div>'
         + '</div>';
@@ -549,7 +1358,7 @@
       card.onclick = function () { openBook(idx); };
     }
 
-    // ---- Progress persistence ----
+    // ---- Progress & Settings Persistence ----
     function loadProgress() {
       try { return JSON.parse(localStorage.getItem('ss_legacy_progress') || '{}'); }
       catch (e) { return {}; }
@@ -561,8 +1370,6 @@
         localStorage.setItem('ss_legacy_progress', JSON.stringify(p));
       } catch (e) {}
     }
-
-    // ---- Finished books ----
     function loadFinished() {
       try { return JSON.parse(localStorage.getItem('ss_legacy_finished') || '{}'); }
       catch (e) { return {}; }
@@ -575,8 +1382,6 @@
       } catch (e) {}
     }
     function isFinished(bookId) { return !!loadFinished()[bookId]; }
-
-    // ---- Last-opened book (for the continue-listening card) ----
     function setLastBook(bookId) {
       try { localStorage.setItem('ss_legacy_last', bookId); } catch (e) {}
     }
@@ -584,25 +1389,6 @@
       try { return localStorage.getItem('ss_legacy_last'); } catch (e) { return null; }
     }
 
-    // ---- "Sent to VLC" memory ----
-    function loadVlc() {
-      try { return JSON.parse(localStorage.getItem('ss_legacy_vlc') || '{}'); }
-      catch (e) { return {}; }
-    }
-    function markVlc(bookId, chapterIndex) {
-      try {
-        var v = loadVlc();
-        if (!v[bookId]) v[bookId] = {};
-        v[bookId][chapterIndex] = 1;
-        localStorage.setItem('ss_legacy_vlc', JSON.stringify(v));
-      } catch (e) {}
-    }
-    function isVlcDone(bookId, chapterIndex) {
-      var v = loadVlc();
-      return !!(v[bookId] && v[bookId][chapterIndex]);
-    }
-
-    // ---- Playback speed ----
     var SPEEDS = [1, 1.25, 1.5, 0.75];
     function getSpeed() {
       try {
@@ -614,16 +1400,315 @@
       try { localStorage.setItem('ss_legacy_speed', String(s)); } catch (e) {}
     }
 
-    // ---- Detail / player view ----
-    var current = null;     // current book
+    // =========================================================================
+    // Offline Download Manager (Sequential, Cancellable, Memory-Safe)
+    // =========================================================================
+    var activeDownload = null;
+
+    function downloadBinary(url, maxBytes, onProgress, cb) {
+      var x = new XMLHttpRequest();
+      x.open('GET', url, true);
+      x.responseType = 'arraybuffer';
+      x.onprogress = function (e) {
+        if (e && e.lengthComputable) {
+          if (maxBytes && e.total > maxBytes) {
+            x.abort();
+            cb(new Error('File is ' + fmtBytes(e.total) + ', exceeding older iPad browser memory (' + fmtBytes(maxBytes) + ' max per chapter).'));
+            return;
+          }
+          if (onProgress) onProgress(e.loaded, e.total);
+        }
+      };
+      x.onload = function () {
+        if (x.status >= 200 && x.status < 300 && x.response) {
+          var buf = x.response;
+          if (maxBytes && buf.byteLength > maxBytes) {
+            cb(new Error('File is too large for browser memory.'));
+            return;
+          }
+          var ct = '';
+          try { ct = x.getResponseHeader('Content-Type') || ''; } catch (e) {}
+          cb(null, buf, ct);
+        } else if (x.status === 403) {
+          cb(new Error('Google Drive rate-limited this download (HTTP 403). Wait 1 minute and try again.'));
+        } else {
+          cb(new Error('Download failed (HTTP ' + x.status + ')'));
+        }
+      };
+      x.onerror = function () { cb(new Error('Network error while downloading from Google Drive.')); };
+      x.send();
+      return x;
+    }
+
+    function downloadSingleChapter(book, chIndex, done) {
+      if (isOfflineActive()) {
+        showOfflineNotice('Turn off Offline Mode in the top bar first to download chapters.', true);
+        if (done) done(new Error('Offline'));
+        return;
+      }
+      var ch = book.chapters[chIndex];
+      if (!ch) { if (done) done(new Error('Missing chapter')); return; }
+      if (ch.size && ch.size > MAX_CHAPTER_BYTES) {
+        var bigErr = new Error('This file is ' + fmtBytes(ch.size) + ' (single huge file). Stream over Wi-Fi or tap VLC.');
+        showOfflineNotice(bigErr.message, true);
+        if (done) done(bigErr);
+        return;
+      }
+      if (activeDownload) {
+        showOfflineNotice('Another download is already running.', true);
+        if (done) done(new Error('Busy'));
+        return;
+      }
+
+      activeDownload = { bookId: book.id, chapterId: ch.id, pct: 0, cancelled: false, xhr: null };
+      renderOfflinePanel();
+      renderChapters();
+
+      activeDownload.xhr = downloadBinary(ch.url, MAX_CHAPTER_BYTES, function (loaded, total) {
+        if (!activeDownload) return;
+        var pct = total ? Math.round((loaded / total) * 100) : 0;
+        if (pct !== activeDownload.pct) {
+          activeDownload.pct = pct;
+          updateDownloadProgressUI('Downloading "' + ch.name + '" (' + pct + '% - ' + fmtBytes(loaded) + ')', pct);
+        }
+      }, function (err, buffer, contentType) {
+        var wasCancelled = activeDownload && activeDownload.cancelled;
+        activeDownload = null;
+        if (wasCancelled) {
+          renderOfflinePanel();
+          renderChapters();
+          if (done) done(new Error('Cancelled'));
+          return;
+        }
+        if (err || !buffer) {
+          showOfflineNotice(err ? err.message : 'Download failed', true);
+          renderOfflinePanel();
+          renderChapters();
+          if (done) done(err || new Error('Failed'));
+          return;
+        }
+        var mime = guessMime(ch.name, contentType || ch.mime);
+        saveOfflineItem(ch.id, {
+          id: ch.id,
+          bookId: book.id,
+          mime: mime,
+          size: buffer.byteLength,
+          savedAt: (new Date()).getTime()
+        }, buffer, function (saveErr) {
+          buffer = null;
+          if (saveErr) {
+            showOfflineNotice('Could not save to iPad storage: ' + saveErr.message, true);
+          }
+          renderOfflinePanel();
+          renderChapters();
+          if (done) done(saveErr);
+        });
+      });
+    }
+
+    function downloadWholeBook(book) {
+      if (activeDownload) return;
+      if (isOfflineActive()) {
+        showOfflineNotice('Turn off Offline Mode in the top bar first so the iPad can download from Wi-Fi.', true);
+        return;
+      }
+      var queue = [];
+      var skippedHuge = 0;
+      for (var i = 0; i < book.chapters.length; i++) {
+        var ch = book.chapters[i];
+        if (isChapterSaved(ch.id)) continue;
+        if (ch.size && ch.size > MAX_CHAPTER_BYTES) {
+          skippedHuge++;
+          continue;
+        }
+        queue.push(i);
+      }
+      if (!queue.length) {
+        if (skippedHuge > 0) {
+          showOfflineNotice('This book is a single ' + fmtBytes(book.chapters[0].size) + ' file, which exceeds older iPad browser memory. Stream on Wi-Fi or use VLC.', true);
+        }
+        renderOfflinePanel();
+        return;
+      }
+
+      activeDownload = { bookId: book.id, chapterId: null, pct: -1, cancelled: false, xhr: null };
+      renderOfflinePanel();
+
+      var step = 0;
+      function nextInQueue() {
+        if (!activeDownload || activeDownload.cancelled) {
+          activeDownload = null;
+          renderOfflinePanel();
+          renderChapters();
+          return;
+        }
+        if (step >= queue.length) {
+          activeDownload = null;
+          renderOfflinePanel();
+          renderChapters();
+          showOfflineNotice(
+            skippedHuge > 0
+              ? 'Saved chapters! (' + skippedHuge + ' oversized file skipped).'
+              : 'All chapters saved! You can turn ON "Offline" in the top bar (or turn off Wi-Fi) for lag-free listening.',
+            false
+          );
+          return;
+        }
+
+        var chIdx = queue[step];
+        var ch = book.chapters[chIdx];
+        activeDownload.chapterId = ch.id;
+        activeDownload.pct = -1;
+        renderChapters();
+        updateDownloadProgressUI('Saving chapter ' + (step + 1) + ' of ' + queue.length + ': ' + ch.name, Math.round((step / queue.length) * 100));
+
+        activeDownload.xhr = downloadBinary(ch.url, MAX_CHAPTER_BYTES, function (loaded, total) {
+          if (!activeDownload) return;
+          var chPct = total ? (loaded / total) : 0;
+          var pctInt = Math.round(chPct * 100);
+          if (pctInt !== activeDownload.pct) {
+            activeDownload.pct = pctInt;
+            var overallPct = Math.round(((step + chPct) / queue.length) * 100);
+            updateDownloadProgressUI(
+              'Saving ' + (step + 1) + '/' + queue.length + ': ' + ch.name + ' (' + pctInt + '%)',
+              overallPct
+            );
+          }
+        }, function (err, buffer, contentType) {
+          if (!activeDownload || activeDownload.cancelled) {
+            activeDownload = null;
+            renderOfflinePanel();
+            renderChapters();
+            return;
+          }
+          if (err || !buffer) {
+            activeDownload = null;
+            showOfflineNotice(err ? err.message : 'Download interrupted.', true);
+            renderOfflinePanel();
+            renderChapters();
+            return;
+          }
+          var mime = guessMime(ch.name, contentType || ch.mime);
+          saveOfflineItem(ch.id, {
+            id: ch.id,
+            bookId: book.id,
+            mime: mime,
+            size: buffer.byteLength,
+            savedAt: (new Date()).getTime()
+          }, buffer, function (saveErr) {
+            buffer = null;
+            if (saveErr) {
+              activeDownload = null;
+              showOfflineNotice('Storage error: ' + saveErr.message, true);
+              renderOfflinePanel();
+              renderChapters();
+              return;
+            }
+            step++;
+            setTimeout(nextInQueue, 400);
+          });
+        });
+      }
+      nextInQueue();
+    }
+
+    function cancelActiveDownload() {
+      if (!activeDownload) return;
+      activeDownload.cancelled = true;
+      if (activeDownload.xhr) {
+        try { activeDownload.xhr.abort(); } catch (e) {}
+      }
+      activeDownload = null;
+      renderOfflinePanel();
+      renderChapters();
+    }
+
+    function removeWholeBookOffline(book) {
+      var i = 0;
+      function nextDel() {
+        if (i >= book.chapters.length) {
+          renderOfflinePanel();
+          renderChapters();
+          return;
+        }
+        deleteOfflineItem(book.chapters[i].id, function () {
+          i++;
+          nextDel();
+        });
+      }
+      nextDel();
+    }
+
+    // =========================================================================
+    // Detail & Player View (1Hz throttled UI, Offline-first, Auto-retry)
+    // =========================================================================
+    var current = null;
     var currentChapter = 0;
     var audioEl = null;
     var lastSaved = 0;
-    var wantPlaying = false; // user's intent, used to recover after iOS suspends audio
+    var lastUiSec = -1;
+    var lastKnownTime = 0;
+    var wantPlaying = false;
+    var activeBlobUrl = null;
+    var activeOfflineRec = null;
+    var preferDataUrl = false;
+    var streamRetryCount = 0;
+    var streamRetryTimer = null;
+    var offlineNoticeMsg = '';
+    var offlineNoticeWarn = false;
+
+    function revokeActiveBlob() {
+      if (activeBlobUrl) {
+        try { (window.URL || window.webkitURL).revokeObjectURL(activeBlobUrl); } catch (e) {}
+        activeBlobUrl = null;
+      }
+    }
+
+    function clearStreamRetry() {
+      if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
+    }
+
+    function showOfflineNotice(msg, isWarn) {
+      offlineNoticeMsg = msg || '';
+      offlineNoticeWarn = !!isWarn;
+      var el = document.getElementById('offlineMsg');
+      if (el) {
+        el.style.display = msg ? 'block' : 'none';
+        el.style.color = isWarn ? '#b91c1c' : '#15803d';
+        el.innerHTML = esc(msg);
+      }
+    }
+
+    function updateDownloadProgressUI(label, pct) {
+      var wrap = document.getElementById('dlProgWrap');
+      var txt = document.getElementById('dlProgText');
+      var bar = document.getElementById('dlProgFill');
+      if (wrap) wrap.style.display = 'block';
+      if (txt) txt.innerHTML = esc(label);
+      if (bar) bar.style.width = Math.max(2, Math.min(100, pct || 0)) + '%';
+    }
+
+    function showPlayError(msg, allowRetry) {
+      var box = document.getElementById('playErrBox');
+      if (!box) return;
+      if (!msg) { box.style.display = 'none'; box.innerHTML = ''; return; }
+      box.style.display = 'block';
+      box.innerHTML = esc(msg) + (allowRetry ? ' <button type="button" id="retryPlayBtn">Retry</button>' : '');
+      var rb = document.getElementById('retryPlayBtn');
+      if (rb) {
+        rb.onclick = function () {
+          showPlayError('', false);
+          streamRetryCount = 0;
+          playChapter(currentChapter, true, lastKnownTime || 0);
+        };
+      }
+    }
 
     function openBook(index) {
+      imgQueue = [];
       current = books[index];
       setLastBook(current.id);
+      offlineNoticeMsg = '';
       currentChapter = 0;
       var saved = loadProgress()[current.id];
       var resumeTime = 0;
@@ -631,21 +1716,39 @@
         currentChapter = saved.c;
         resumeTime = saved.t || 0;
       }
+      // If in Offline Mode and resumed chapter isn't downloaded, jump to first downloaded chapter
+      if (isOfflineActive() && current.chapters[currentChapter] && !isChapterSaved(current.chapters[currentChapter].id)) {
+        for (var k = 0; k < current.chapters.length; k++) {
+          if (isChapterSaved(current.chapters[k].id)) {
+            currentChapter = k;
+            resumeTime = 0;
+            break;
+          }
+        }
+      }
 
       libraryView.style.display = 'none';
       detailView.style.display = 'block';
-      topbar.className = 'topbar has-back';
       backBtn.style.display = 'inline-block';
       topTitle.innerHTML = esc(current.title);
+      refreshOfflineModeUI();
 
-      var heroImg = current.cover
-        ? '<img src="' + current.cover + '" alt="">'
-        : '<span class="ph2">' + esc(current.title) + '</span>';
+      var heroHtml;
+      if (liteCoversMode || !current.cover) {
+        heroHtml = '<span class="ph2" style="background:' + colorForTitle(current.title) + '">' + esc(current.title) + '</span>';
+      } else if (memThumbs[current.id]) {
+        heroHtml = '<img id="detailHeroImg" src="' + memThumbs[current.id] + '" alt="">';
+      } else {
+        heroHtml = '<img id="detailHeroImg" alt="">';
+      }
+
       var html = '<div class="player-col">'
-        + '<div class="hero">' + heroImg + '</div>'
+        + '<div class="hero" id="detailHero">' + heroHtml + '</div>'
         + '<h2>' + esc(current.title) + '</h2>'
         + (current.series ? '<div class="sub">' + esc(current.series) + '</div>' : '')
         + '<div class="nowplaying" id="nowPlaying"></div>'
+        + '<div class="playmode" id="playMode"></div>'
+        + '<div class="playerr" id="playErrBox"></div>'
         + '<audio id="player" preload="metadata"></audio>'
         + '<div class="seekrow">'
         +   '<input class="seek" id="seek" type="range" min="0" max="1000" value="0" step="1">'
@@ -665,44 +1768,174 @@
         + '</div>'
         + '</div>'
         + '<div class="chapters-col">'
-        + '<div class="offline">'
-        +   '📶 Listening offline? Download chapters into the VLC app to play them with no connection.'
-        +   '<button class="dlall" id="dlAllBtn" type="button">&#8681; Send whole book to VLC</button>'
-        +   '<div class="hint" id="vlcHint">If nothing happened, install the free <b>VLC</b> app from the App Store, then tap again.</div>'
-        + '</div>'
+        + '<div id="offlinePanel"></div>'
         + '<div id="chapterList"></div>'
         + '</div>';
       detailView.innerHTML = html;
 
+      var dImg = document.getElementById('detailHeroImg');
+      if (dImg && !memThumbs[current.id] && current.cover) {
+        enqueueCover(dImg, current.id, current.cover, current.title);
+      }
+
       audioEl = document.getElementById('player');
+      renderOfflinePanel();
       renderChapters();
       wireControls();
-      wireDownloads();
 
+      // Throttle timeupdate DOM touches to 1x per second to eliminate playback lag on old iPads!
       audioEl.addEventListener('timeupdate', function () {
-        updateSeek();
+        var ct = audioEl.currentTime || 0;
+        if (ct > 0) lastKnownTime = ct;
+        var sec = Math.floor(ct);
+        if (sec === lastUiSec) return;
+        lastUiSec = sec;
+        updateSeek(false);
         var now = (new Date()).getTime();
-        if (now - lastSaved > 3000) {
+        if (now - lastSaved > 4000) {
           lastSaved = now;
-          saveProgress(current.id, currentChapter, audioEl.currentTime);
+          saveProgress(current.id, currentChapter, ct);
         }
       });
-      audioEl.addEventListener('loadedmetadata', updateSeek);
-      audioEl.addEventListener('durationchange', updateSeek);
+      audioEl.addEventListener('loadedmetadata', function () {
+        applySpeed();
+        updateSeek(true);
+      });
+      audioEl.addEventListener('durationchange', function () { updateSeek(true); });
+      audioEl.addEventListener('playing', function () {
+        streamRetryCount = 0;
+        showPlayError('', false);
+        activeOfflineRec = null;
+      });
       audioEl.addEventListener('play', function () { wantPlaying = true; hideResume(); updatePlayIcon(); });
-      audioEl.addEventListener('pause', updatePlayIcon);
+      audioEl.addEventListener('pause', function () {
+        if (current && audioEl && audioEl.currentTime > 0) {
+          saveProgress(current.id, currentChapter, audioEl.currentTime);
+        }
+        updatePlayIcon();
+      });
       audioEl.addEventListener('ended', function () {
         if (currentChapter < current.chapters.length - 1) {
-          playChapter(currentChapter + 1, true);
+          playChapter(currentChapter + 1, true, 0);
         } else {
-          // Reached the end of the last chapter: mark the book finished.
           wantPlaying = false;
           setFinished(current.id, true);
           updatePlayIcon();
         }
       });
+      audioEl.addEventListener('error', function () {
+        if (activeBlobUrl && activeOfflineRec && activeOfflineRec.buffer && activeOfflineRec.buffer.byteLength <= MAX_DATA_URL_BYTES) {
+          preferDataUrl = true;
+          var rec = activeOfflineRec;
+          activeOfflineRec = null;
+          revokeActiveBlob();
+          try {
+            var dUrl = arrayBufferToDataUrl(rec.buffer, rec.mime);
+            audioEl.src = dUrl;
+            audioEl.load();
+            if (wantPlaying) { try { audioEl.play(); } catch (e) {} }
+            return;
+          } catch (convErr) {}
+        }
+
+        if (!activeBlobUrl && current) {
+          if (isOfflineActive()) {
+            wantPlaying = false;
+            updatePlayIcon();
+            showPlayError('Offline Mode is ON and this chapter is not saved on the iPad yet.', false);
+            return;
+          }
+          if (streamRetryCount < 3) {
+            streamRetryCount++;
+            var delay = 1500 * streamRetryCount;
+            showPlayError('Google Drive hiccup — reconnecting (' + streamRetryCount + '/3)...', false);
+            clearStreamRetry();
+            var resumeAt = lastKnownTime || 0;
+            streamRetryTimer = setTimeout(function () {
+              if (!audioEl || !current) return;
+              playChapter(currentChapter, wantPlaying, resumeAt);
+            }, delay);
+            return;
+          }
+          wantPlaying = false;
+          updatePlayIcon();
+          showPlayError('Google Drive stream interrupted. Save this book offline for lag-free listening, or tap Retry.', true);
+        }
+      });
 
       playChapter(currentChapter, false, resumeTime);
+    }
+
+    function renderOfflinePanel() {
+      var panel = document.getElementById('offlinePanel');
+      if (!panel || !current) return;
+
+      var stats = getBookSavedStats(current);
+      var isDownloadingThis = activeDownload && activeDownload.bookId === current.id;
+      var singleHuge = current.chapters.length === 1 && current.chapters[0].size > MAX_CHAPTER_BYTES;
+      var off = isOfflineActive();
+
+      var statusLine = '';
+      if (stats.allSaved) {
+        statusLine = '&#10003; All ' + stats.totalCount + ' chapters saved on this iPad'
+          + (stats.savedBytes ? ' (' + fmtBytes(stats.savedBytes) + ')' : '')
+          + ' — plays 100% offline with zero Wi-Fi or lag!';
+      } else if (stats.savedCount > 0) {
+        statusLine = 'Saved on this iPad: ' + stats.savedCount + ' of ' + stats.totalCount + ' chapters'
+          + (stats.savedBytes ? ' (' + fmtBytes(stats.savedBytes) + ')' : '') + '.';
+      } else if (singleHuge) {
+        statusLine = 'Single ' + fmtBytes(current.chapters[0].size) + ' audio file (exceeds older iPad browser memory). Stream on Wi-Fi or open in VLC.';
+      } else if (off) {
+        statusLine = 'Offline Mode is ON. Tap "Offline: ON" in the top bar while on Wi-Fi to download this book.';
+      } else {
+        statusLine = 'Download this book to iPad storage so it plays instantly offline with zero Google Drive lag.'
+          + (stats.totalBytes ? ' (~' + fmtBytes(stats.totalBytes) + ')' : '');
+      }
+
+      var html = '<div class="offline-box' + (singleHuge ? ' warn' : '') + '">'
+        + '<div class="offline-title">&#128190; iPad Offline Storage</div>'
+        + '<div class="offline-sub">' + statusLine + '</div>'
+        + '<div id="offlineMsg" style="display:' + (offlineNoticeMsg ? 'block' : 'none') + ';font-weight:bold;margin-bottom:6px;color:' + (offlineNoticeWarn ? '#b91c1c' : '#15803d') + '">' + esc(offlineNoticeMsg) + '</div>'
+        + '<div>';
+
+      if (isDownloadingThis) {
+        html += '<button class="dl-sec-btn" id="cancelDlBtn" type="button">&#10005; Cancel Download</button>';
+      } else if (!singleHuge) {
+        if (!stats.allSaved && !off) {
+          var btnLabel = stats.savedCount > 0 ? '&#8681; Save Remaining Chapters' : '&#8681; Save Book Offline';
+          html += '<button class="dl-main-btn" id="dlBookBtn" type="button">' + btnLabel + '</button>';
+        }
+        if (stats.savedCount > 0) {
+          html += '<button class="dl-sec-btn" id="rmBookBtn" type="button">Remove Offline Copy</button>';
+        }
+      } else if (!off) {
+        html += '<button class="dl-main-btn" style="background:#ea580c" id="vlcBookBtn" type="button">&#8681; Open in VLC App</button>';
+      }
+
+      html += '</div>'
+        + '<div class="dl-prog-wrap" id="dlProgWrap" style="display:' + (isDownloadingThis ? 'block' : 'none') + '">'
+        +   '<div id="dlProgText" style="font-size:12px;font-weight:bold;">Downloading&hellip;</div>'
+        +   '<div class="dl-prog-bar"><i id="dlProgFill"></i></div>'
+        + '</div>'
+        + '</div>';
+
+      panel.innerHTML = html;
+
+      var dlBtn = document.getElementById('dlBookBtn');
+      if (dlBtn) dlBtn.onclick = function () {
+        offlineNoticeMsg = '';
+        downloadWholeBook(current);
+      };
+      var cancelBtn = document.getElementById('cancelDlBtn');
+      if (cancelBtn) cancelBtn.onclick = function () { cancelActiveDownload(); };
+      var rmBtn = document.getElementById('rmBookBtn');
+      if (rmBtn) rmBtn.onclick = function () {
+        if (window.confirm('Remove the offline copy of "' + current.title + '" from this iPad?')) {
+          removeWholeBookOffline(current);
+        }
+      };
+      var vlcBtn = document.getElementById('vlcBookBtn');
+      if (vlcBtn) vlcBtn.onclick = function () { sendToVlc(0); };
     }
 
     function fmtTime(s) {
@@ -713,8 +1946,9 @@
     }
 
     var seeking = false;
+    var cachedDurSec = -1;
 
-    function updateSeek() {
+    function updateSeek(forceDur) {
       if (seeking || !audioEl) return;
       var seek = document.getElementById('seek');
       var cur = document.getElementById('curTime');
@@ -723,7 +1957,11 @@
       var d = audioEl.duration;
       if (d && d !== Infinity && !isNaN(d)) {
         seek.value = Math.round((audioEl.currentTime / d) * 1000);
-        if (dur) dur.innerHTML = fmtTime(d);
+        var dSec = Math.floor(d);
+        if (dur && (forceDur || dSec !== cachedDurSec)) {
+          cachedDurSec = dSec;
+          dur.innerHTML = fmtTime(dSec);
+        }
       }
       if (cur) cur.innerHTML = fmtTime(audioEl.currentTime);
     }
@@ -745,34 +1983,55 @@
       var seek = document.getElementById('seek');
       document.getElementById('playBtn').onclick = function () {
         if (!audioEl) return;
-        if (audioEl.paused) { wantPlaying = true; hideResume(); try { audioEl.play(); } catch (e) {} }
-        else { wantPlaying = false; audioEl.pause(); }
+        if (audioEl.paused) {
+          var ch = current && current.chapters[currentChapter];
+          if (ch && isOfflineActive() && !isChapterSaved(ch.id)) {
+            showPlayError('This chapter is not saved offline. Turn off Offline Mode in the top bar while on Wi-Fi to stream or save it.', false);
+            return;
+          }
+          wantPlaying = true;
+          hideResume();
+          showPlayError('', false);
+          try { audioEl.play(); } catch (e) {}
+        } else {
+          wantPlaying = false;
+          audioEl.pause();
+        }
       };
       document.getElementById('backBtn15').onclick = function () {
-        if (audioEl) audioEl.currentTime = Math.max(0, audioEl.currentTime - 15);
+        if (audioEl) {
+          audioEl.currentTime = Math.max(0, audioEl.currentTime - 15);
+          lastUiSec = -1;
+          updateSeek(false);
+        }
       };
       document.getElementById('fwdBtn15').onclick = function () {
-        if (audioEl && audioEl.duration) audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 15);
+        if (audioEl && audioEl.duration) {
+          audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 15);
+          lastUiSec = -1;
+          updateSeek(false);
+        }
       };
       document.getElementById('prevBtn').onclick = function () {
-        if (currentChapter > 0) playChapter(currentChapter - 1, true);
+        if (currentChapter > 0) playChapter(currentChapter - 1, true, 0);
       };
       document.getElementById('nextBtn').onclick = function () {
-        if (currentChapter < current.chapters.length - 1) playChapter(currentChapter + 1, true);
+        if (currentChapter < current.chapters.length - 1) playChapter(currentChapter + 1, true, 0);
       };
       seek.addEventListener('touchstart', function () { seeking = true; });
       seek.addEventListener('mousedown', function () { seeking = true; });
       function commitSeek() {
         if (audioEl && audioEl.duration && audioEl.duration !== Infinity) {
           audioEl.currentTime = (seek.value / 1000) * audioEl.duration;
+          lastUiSec = -1;
         }
         seeking = false;
+        updateSeek(false);
       }
       seek.addEventListener('change', commitSeek);
       seek.addEventListener('touchend', commitSeek);
       seek.addEventListener('mouseup', commitSeek);
 
-      // Speed control
       var speedBtn = document.getElementById('speedBtn');
       updateSpeedLabel();
       speedBtn.onclick = function () {
@@ -785,7 +2044,6 @@
         updateSpeedLabel();
       };
 
-      // Sleep timer
       var sleepBtn = document.getElementById('sleepBtn');
       sleepBtn.onclick = function () { cycleSleep(); };
     }
@@ -793,23 +2051,22 @@
     function applySpeed() {
       if (!audioEl) return;
       var s = getSpeed();
-      try { audioEl.defaultPlaybackRate = s; audioEl.playbackRate = s; } catch (e) {}
+      try {
+        audioEl.defaultPlaybackRate = s;
+        if (audioEl.readyState >= 1) audioEl.playbackRate = s;
+      } catch (e) {}
     }
     function updateSpeedLabel() {
       var b = document.getElementById('speedBtn');
       if (!b) return;
       var s = getSpeed();
       var label = (s === 1) ? '1' : String(s);
-      b.innerHTML = 'Speed ' + label + '×';
-      if (s !== 1) b.className = 'pill on'; else b.className = 'pill';
+      b.innerHTML = 'Speed ' + label + '&times;';
+      b.className = (s !== 1) ? 'pill on' : 'pill';
     }
 
-    // ---- Sleep timer ----
     var SLEEP_MINS = [0, 15, 30, 45, 60];
-    var sleepTimer = null;
-    var sleepEndsAt = 0;
-    var sleepTick = null;
-
+    var sleepTimer = null, sleepEndsAt = 0, sleepTick = null;
     function clearSleep() {
       if (sleepTimer) { clearTimeout(sleepTimer); sleepTimer = null; }
       if (sleepTick) { clearInterval(sleepTick); sleepTick = null; }
@@ -818,7 +2075,6 @@
     function cycleSleep() {
       var btn = document.getElementById('sleepBtn');
       if (!btn) return;
-      // Figure out current selection from remaining minutes (0 if off).
       var curMin = sleepEndsAt ? Math.ceil((sleepEndsAt - (new Date()).getTime()) / 60000) : 0;
       var idx = 0;
       for (var i = 0; i < SLEEP_MINS.length; i++) { if (SLEEP_MINS[i] === curMin) { idx = i; break; } }
@@ -831,6 +2087,7 @@
       }
       sleepEndsAt = (new Date()).getTime() + mins * 60000;
       sleepTimer = setTimeout(function () {
+        wantPlaying = false;
         if (audioEl) { try { audioEl.pause(); } catch (e) {} }
         clearSleep();
         var b = document.getElementById('sleepBtn');
@@ -849,102 +2106,111 @@
 
     function renderChapters() {
       var list = document.getElementById('chapterList');
+      if (!list || !current) return;
+      var off = isOfflineActive();
       var html = '';
       for (var i = 0; i < current.chapters.length; i++) {
-        var done = isVlcDone(current.id, i);
+        var ch = current.chapters[i];
+        var saved = isChapterSaved(ch.id);
+        var isBusy = activeDownload && activeDownload.chapterId === ch.id;
+        var isHuge = ch.size && ch.size > MAX_CHAPTER_BYTES;
+        var sizeTxt = ch.size ? '<span class="chsize">(' + fmtBytes(ch.size) + ')</span>' : '';
+        var unavailOffline = off && !saved;
+
+        var btnClass = 'savebtn';
+        var btnLabel = off ? 'Offline' : '&#8681; Save';
+        if (isBusy) {
+          btnClass = 'savebtn busy';
+          btnLabel = 'Saving&hellip;';
+        } else if (saved) {
+          btnClass = 'savebtn saved';
+          btnLabel = '&#10003; Saved';
+        } else if (isHuge && !off) {
+          btnClass = 'savebtn vlc';
+          btnLabel = '&#8681; VLC';
+        }
+
         html += '<div class="chrow">'
-              + '<button class="chapter' + (i === currentChapter ? ' active' : '')
-              +   '" type="button" data-i="' + i + '">' + esc(current.chapters[i].name) + '</button>'
-              + '<button class="vlcbtn' + (done ? ' done' : '') + '" type="button" data-dl="' + i + '" '
-              +   'title="Download to VLC">' + (done ? '&#10003; VLC' : '&#8681; VLC') + '</button>'
+              + '<button class="chapter' + (i === currentChapter ? ' active' : '') + (unavailOffline ? ' disabled-offline' : '')
+              +   '" type="button" data-i="' + i + '">' + esc(ch.name) + sizeTxt + '</button>'
+              + '<button class="' + btnClass + '" type="button" data-act="' + i + '">' + btnLabel + '</button>'
               + '</div>';
       }
       list.innerHTML = html;
+
       var btns = list.getElementsByClassName('chapter');
       for (var b = 0; b < btns.length; b++) {
-        btns[b].onclick = function () { playChapter(parseInt(this.getAttribute('data-i'), 10), true); };
+        btns[b].onclick = function () {
+          if (audioEl && audioEl.paused) {
+            try { audioEl.load(); } catch (e) {}
+          }
+          playChapter(parseInt(this.getAttribute('data-i'), 10), true, 0);
+        };
       }
-      var dls = list.getElementsByClassName('vlcbtn');
-      for (var d = 0; d < dls.length; d++) {
-        dls[d].onclick = function () { sendToVlc(parseInt(this.getAttribute('data-dl'), 10)); };
+
+      var acts = list.getElementsByClassName('savebtn');
+      for (var d = 0; d < acts.length; d++) {
+        acts[d].onclick = function () {
+          var idx = parseInt(this.getAttribute('data-act'), 10);
+          var ch = current.chapters[idx];
+          if (!ch || activeDownload) return;
+          if (isChapterSaved(ch.id)) {
+            if (window.confirm('Remove offline download for "' + ch.name + '"?')) {
+              deleteOfflineItem(ch.id, function () {
+                renderOfflinePanel();
+                renderChapters();
+              });
+            }
+          } else if (isOfflineActive()) {
+            showOfflineNotice('Turn off Offline Mode in the top bar while connected to Wi-Fi to download this chapter.', true);
+          } else if (ch.size && ch.size > MAX_CHAPTER_BYTES) {
+            sendToVlc(idx);
+          } else {
+            offlineNoticeMsg = '';
+            downloadSingleChapter(current, idx);
+          }
+        };
       }
     }
 
-    // ---- Download to VLC (offline) ----
-    // VLC for iOS registers the vlc-x-callback scheme; its "download" action
-    // pulls a remote file into VLC's offline library.
-    function vlcDownloadUrl(mediaUrl, fileName) {
-      var u = 'vlc-x-callback://x-callback-url/download?url=' + encodeURIComponent(mediaUrl);
+    function vlcDownloadUrl(mUrl, fileName) {
+      var u = 'vlc-x-callback://x-callback-url/download?url=' + encodeURIComponent(mUrl);
       if (fileName) u += '&filename=' + encodeURIComponent(fileName);
       return u;
     }
-
-    function fireScheme(url) {
-      // Navigating an iframe to the scheme avoids leaving the page if VLC
-      // is absent; if installed, iOS hands off to it.
+    function sendToVlc(index) {
+      var ch = current.chapters[index];
+      if (!ch) return;
+      var name = ch.name || 'audio';
+      if (!/\.[a-z0-9]{2,4}$/i.test(name)) name += '.mp3';
       var f = document.createElement('iframe');
       f.style.display = 'none';
-      f.src = url;
+      f.src = vlcDownloadUrl(ch.url, name);
       document.body.appendChild(f);
       setTimeout(function () { try { document.body.removeChild(f); } catch (e) {} }, 1500);
     }
 
-    function chapterFileName(ch) {
-      var name = ch.name || 'audio';
-      if (!/\.[a-z0-9]{2,4}$/i.test(name)) name += '.mp3';
-      return name;
-    }
-
-    function sendToVlc(index) {
-      var ch = current.chapters[index];
-      if (!ch) return;
-      fireScheme(vlcDownloadUrl(ch.url, chapterFileName(ch)));
-      markVlc(current.id, index);
-      renderChapters();
-      var hint = document.getElementById('vlcHint');
-      if (hint) hint.style.display = 'block';
-    }
-
-    function wireDownloads() {
-      var dlAll = document.getElementById('dlAllBtn');
-      if (!dlAll) return;
-      dlAll.onclick = function () {
-        // Queue each chapter to VLC with a small stagger so the scheme
-        // hand-offs don't collide.
-        var hint = document.getElementById('vlcHint');
-        if (hint) hint.style.display = 'block';
-        var i = 0;
-        function next() {
-          if (i >= current.chapters.length) { renderChapters(); return; }
-          var ch = current.chapters[i];
-          fireScheme(vlcDownloadUrl(ch.url, chapterFileName(ch)));
-          markVlc(current.id, i);
-          i++;
-          setTimeout(next, 1200);
-        }
-        next();
-      };
-    }
+    var playToken = 0;
 
     function playChapter(index, autoplay, resumeTime) {
-      currentChapter = index;
-      var ch = current.chapters[index];
-      document.getElementById('nowPlaying').innerHTML = 'Now playing: ' + esc(ch.name);
-      audioEl.src = ch.url;
+      if (!current || !audioEl) return;
+      clearStreamRetry();
+      revokeActiveBlob();
+      activeOfflineRec = null;
+      showPlayError('', false);
 
-      if (resumeTime && resumeTime > 0) {
-        var seekOnce = function () {
-          try { audioEl.currentTime = Math.max(0, resumeTime - 3); } catch (e) {}
-          audioEl.removeEventListener('loadedmetadata', seekOnce);
-        };
-        audioEl.addEventListener('loadedmetadata', seekOnce);
-      }
-      audioEl.load();
-      applySpeed();
-      if (autoplay) { wantPlaying = true; try { audioEl.play(); } catch (e) {} }
+      currentChapter = index;
+      lastKnownTime = resumeTime || 0;
+      lastUiSec = -1;
+      cachedDurSec = -1;
+      var token = ++playToken;
+      var ch = current.chapters[index];
+      var np = document.getElementById('nowPlaying');
+      var pm = document.getElementById('playMode');
+      if (np) np.innerHTML = 'Now playing: ' + esc(ch.name);
+
       renderChapters();
       updateNavButtons();
-      updatePlayIcon();
       var cur = document.getElementById('curTime');
       var dur = document.getElementById('durTime');
       if (cur) cur.innerHTML = '0:00';
@@ -952,26 +2218,102 @@
       var seek = document.getElementById('seek');
       if (seek) seek.value = 0;
       saveProgress(current.id, currentChapter, resumeTime || 0);
+
+      function attachSourceAndStart(srcUrl, isLocal) {
+        if (token !== playToken || !audioEl) return;
+        if (pm) {
+          pm.className = isLocal ? 'playmode local' : 'playmode';
+          pm.innerHTML = isLocal
+            ? '&#10003; Playing 100% offline from iPad storage'
+            : '&#9729; Streaming from Google Drive';
+        }
+        audioEl.src = srcUrl;
+        if (resumeTime && resumeTime > 0) {
+          var seekOnce = function () {
+            try { audioEl.currentTime = Math.max(0, resumeTime - 3); } catch (e) {}
+            audioEl.removeEventListener('loadedmetadata', seekOnce);
+          };
+          audioEl.addEventListener('loadedmetadata', seekOnce);
+        }
+        audioEl.load();
+        try { audioEl.defaultPlaybackRate = getSpeed(); } catch (e) {}
+
+        if (autoplay) {
+          wantPlaying = true;
+          try { audioEl.play(); } catch (e) {}
+          setTimeout(function () {
+            if (token === playToken && audioEl && wantPlaying && audioEl.paused && !audioEl.error) {
+              showResume();
+            }
+          }, 500);
+        }
+        updatePlayIcon();
+      }
+
+      if (isChapterSaved(ch.id)) {
+        if (pm) { pm.className = 'playmode local'; pm.innerHTML = 'Loading from iPad storage&hellip;'; }
+        getOfflineItem(ch.id, function (err, rec) {
+          if (token !== playToken) return;
+          if (!err && rec && rec.buffer) {
+            var mime = (rec.meta && rec.meta.mime) || guessMime(ch.name, ch.mime);
+            try {
+              if (preferDataUrl && rec.buffer.byteLength <= MAX_DATA_URL_BYTES) {
+                attachSourceAndStart(arrayBufferToDataUrl(rec.buffer, mime), true);
+                return;
+              }
+              var U = window.URL || window.webkitURL;
+              if (U && U.createObjectURL) {
+                activeOfflineRec = { buffer: rec.buffer, mime: mime };
+                activeBlobUrl = U.createObjectURL(new Blob([rec.buffer], { type: mime }));
+                attachSourceAndStart(activeBlobUrl, true);
+                return;
+              }
+              if (rec.buffer.byteLength <= MAX_DATA_URL_BYTES) {
+                attachSourceAndStart(arrayBufferToDataUrl(rec.buffer, mime), true);
+                return;
+              }
+            } catch (blobErr) {}
+          }
+          if (isOfflineActive()) {
+            if (pm) { pm.className = 'playmode'; pm.innerHTML = 'Offline'; }
+            showPlayError('Could not read saved audio. Turn off Offline Mode to re-download.', false);
+          } else {
+            attachSourceAndStart(ch.url, false);
+          }
+        });
+      } else if (isOfflineActive()) {
+        wantPlaying = false;
+        try { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); } catch (e) {}
+        updatePlayIcon();
+        if (pm) { pm.className = 'playmode'; pm.innerHTML = 'Not downloaded yet'; }
+        showPlayError('This chapter is not saved offline. Turn off "Offline: ON" in the top bar while on Wi-Fi to save it.', false);
+      } else {
+        if (pm) { pm.className = 'playmode'; pm.innerHTML = 'Connecting to Google Drive&hellip;'; }
+        attachSourceAndStart(ch.url, false);
+      }
     }
 
     backBtn.onclick = function () {
       wantPlaying = false;
+      playToken++;
+      clearStreamRetry();
+      revokeActiveBlob();
+      activeOfflineRec = null;
       hideResume();
       clearSleep();
-      if (audioEl) { try { audioEl.pause(); } catch (e) {} }
+      if (audioEl) {
+        try { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); } catch (e) {}
+      }
+      current = null;
       detailView.style.display = 'none';
       detailView.innerHTML = '';
       audioEl = null;
       libraryView.style.display = 'block';
-      topbar.className = 'topbar';
       backBtn.style.display = 'none';
       topTitle.innerHTML = 'StorySprout';
-      renderLibrary(); // refresh progress badges for the book we just left
+      renderLibrary();
     };
 
-    // ---- Recover from iOS suspending audio (screen lock / app switch) ----
-    // iOS silently pauses HTML5 audio when Safari is backgrounded. When we come
-    // back, try to resume; if the browser blocks autoplay, show a tap-to-resume bar.
     var resumeBar = document.getElementById('resumeBar');
     function hideResume() { if (resumeBar) resumeBar.style.display = 'none'; }
     function showResume() { if (resumeBar) resumeBar.style.display = 'block'; }
@@ -982,7 +2324,6 @@
     function tryResume() {
       if (!audioEl || !wantPlaying || !audioEl.paused) { hideResume(); return; }
       try { audioEl.play(); } catch (e) {}
-      // If still paused a moment later, the browser blocked it: offer a tap.
       setTimeout(function () {
         if (audioEl && wantPlaying && audioEl.paused) showResume();
         else hideResume();
@@ -996,15 +2337,48 @@
     window.addEventListener('pageshow', tryResume);
     window.addEventListener('focus', tryResume);
 
-    // Search box
+    window.addEventListener('online', function () {
+      refreshOfflineModeUI();
+      if (!current) renderLibrary();
+    });
+    window.addEventListener('offline', function () {
+      imgQueue = [];
+      if (countDownloadedBooks() > 0) onlyOfflineFilter = true;
+      refreshOfflineModeUI();
+      if (!current) renderLibrary();
+    });
+
     var searchBox = document.getElementById('searchBox');
     if (searchBox) {
-      var onSearch = function () { applyFilter(searchBox.value); };
+      var searchTick = null;
+      var onSearch = function () {
+        if (searchTick) clearTimeout(searchTick);
+        searchTick = setTimeout(function () { applyFilter(searchBox.value); }, 120);
+      };
       searchBox.addEventListener('input', onSearch);
       searchBox.addEventListener('keyup', onSearch);
     }
 
-    loadLibrary();
+    // ---- Boot sequence: Instant 0ms local render -> reconcile IndexedDB -> sync only if online & needed ----
+    refreshOfflineModeUI();
+    var cached = loadCachedCatalog();
+    if (cached && cached.books && cached.books.length) {
+      books = cached.books;
+      if (isOfflineActive() && countDownloadedBooks() > 0) onlyOfflineFilter = true;
+      renderLibrary();
+      syncDlIndexFromDB(function () {
+        if (!current) renderLibrary();
+      });
+      var ageMs = (new Date()).getTime() - (cached.savedAt || 0);
+      if (!isOfflineActive() && ageMs > 24 * 3600 * 1000) {
+        syncFromDrive(true);
+      }
+    } else {
+      syncDlIndexFromDB(function () {
+        if (!isOfflineActive()) syncFromDrive(false);
+        else renderLibrary();
+      });
+    }
   })();
   </script>
 </body>
