@@ -16,7 +16,9 @@ const fetchFolderContents = async (folderId, apiKey) => {
   const data = await res.json();
   const files = data.files || [];
   
-  const audioFiles = files.filter(f => f.mimeType.startsWith('audio/'));
+  // Skip playlist/metadata files Drive tags as audio (e.g. Tangled.wax, Zootopia.wax)
+  const isPlaylist = (f) => /\.(m3u8?|cue|pls|wax|asx|wvx|wpl)$/i.test(f.name) || f.mimeType.includes('mpegurl') || f.mimeType.includes('ms-wax');
+  const audioFiles = files.filter(f => f.mimeType.startsWith('audio/') && !isPlaylist(f));
   audioFiles.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 
   const subFolders = files.filter(f => f.mimeType === 'application/vnd.google-apps.folder');

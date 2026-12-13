@@ -26,6 +26,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 // Load .env if present
 const envPath = path.resolve(process.cwd(), '.env');
@@ -225,7 +226,11 @@ async function listDriveFolder(folderId) {
       const data = await res.json();
       const files = data.files || [];
       const audio = files
-        .filter((f) => f.mimeType.startsWith('audio/') && !/\.(m3u8?|cue|pls|nfo|txt|sfv)$/i.test(f.name) && !f.mimeType.includes('mpegurl'))
+        // Skip playlists/metadata (.wax/.m3u/.cue...) and single-file .m4b books
+        // (too large / non-faststart for iOS 9 offline storage; convert to MP3 chapters first)
+        .filter((f) => f.mimeType.startsWith('audio/') &&
+          !/\.(m3u8?|cue|pls|wax|asx|wvx|wpl|nfo|txt|sfv|m4b)$/i.test(f.name) &&
+          !f.mimeType.includes('mpegurl') && !f.mimeType.includes('ms-wax'))
         .sort((a, b) => naturalCompare(a.name, b.name));
       const images = files.filter((f) => f.mimeType.startsWith('image/'));
       const folders = files
@@ -586,7 +591,7 @@ async function main() {
   console.log(`\n✓ Sync complete! Published ${syncedBooks.length} books to ${PUBLIC_CDN_URL}/catalog.json`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch((err) => {
     console.error('\nSync failed:', err);
     process.exit(1);

@@ -4,8 +4,10 @@ import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import legacy from '@vitejs/plugin-legacy'
 
+// Public Cloudflare R2 mirror used by the legacy iOS 9 player (public/legacy.html).
+// legacy.html falls back to Google Drive automatically if catalog.json is unavailable.
 if (!process.env.VITE_LEGACY_CDN_URL) {
-  process.env.VITE_LEGACY_CDN_URL = ''
+  process.env.VITE_LEGACY_CDN_URL = 'https://pub-e0e65d50b84d4418b9f6dd9004854234.r2.dev'
 }
 
 function stampLegacyAppCache() {

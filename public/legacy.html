@@ -1179,7 +1179,7 @@
         for (var i = 0; i < files.length; i++) {
           var f = files[i];
           var lowName = String(f.name || '').toLowerCase();
-          var isPlaylist = /\.(m3u8?|cue|pls|nfo|txt|sfv)$/.test(lowName) || f.mimeType.indexOf('mpegurl') !== -1;
+          var isPlaylist = /\.(m3u8?|cue|pls|wax|asx|wvx|wpl|nfo|txt|sfv)$/.test(lowName) || f.mimeType.indexOf('mpegurl') !== -1 || f.mimeType.indexOf('ms-wax') !== -1;
           if (startsWith(f.mimeType, 'audio/') && !isPlaylist) audio.push(f);
           else if (startsWith(f.mimeType, 'image/')) images.push(f);
           else if (f.mimeType === 'application/vnd.google-apps.folder') folders.push(f);
