@@ -8,7 +8,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "sync-cdn": "node scripts/sync-drive-to-r2.mjs"
   },
   "dependencies": {
     "firebase": "^12.14.0",

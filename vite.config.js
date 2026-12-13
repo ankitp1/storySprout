@@ -4,6 +4,10 @@ import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import legacy from '@vitejs/plugin-legacy'
 
+if (!process.env.VITE_LEGACY_CDN_URL) {
+  process.env.VITE_LEGACY_CDN_URL = ''
+}
+
 function stampLegacyAppCache() {
   return {
     name: 'stamp-legacy-appcache',

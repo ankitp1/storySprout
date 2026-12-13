@@ -11,18 +11,24 @@
           if (location.pathname.indexOf('legacy') !== -1) return;
           var k = '%VITE_GOOGLE_API_KEY%';
           var f = '%VITE_GOOGLE_DRIVE_FOLDER_ID%';
+          var c = '%VITE_LEGACY_CDN_URL%';
+          if (k.indexOf('VITE_') !== -1) k = '';
+          if (f.indexOf('VITE_') !== -1) f = '';
+          if (c.indexOf('VITE_') !== -1) c = '';
           function goLegacy() {
             var savedOk = false;
             try {
-              if (k && k.indexOf('VITE_') === -1 && f && f.indexOf('VITE_') === -1) {
-                localStorage.setItem('ss_legacy_cfg', JSON.stringify({ k: k, f: f }));
+              if ((k && f) || c) {
+                localStorage.setItem('ss_legacy_cfg', JSON.stringify({ k: k, f: f, c: c }));
                 savedOk = !!localStorage.getItem('ss_legacy_cfg');
               }
             } catch (e) {}
             if (savedOk) {
               location.replace('/legacy.html');
             } else {
-              location.replace('/legacy.html?k=' + encodeURIComponent(k) + '&f=' + encodeURIComponent(f));
+              var qs = 'k=' + encodeURIComponent(k) + '&f=' + encodeURIComponent(f);
+              if (c) qs += '&c=' + encodeURIComponent(c);
+              location.replace('/legacy.html?' + qs);
             }
           }
           var ua = navigator.userAgent || '';

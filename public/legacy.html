@@ -496,22 +496,31 @@
 
     var apiKey = qparam('k');
     var folderId = qparam('f');
+    var cdnUrl = qparam('c');
 
     // Persist config in localStorage and normalize URL to clean /legacy.html for AppCache!
     try {
-      if (apiKey && folderId && apiKey.indexOf('VITE_') === -1) {
-        localStorage.setItem(CFG_KEY, JSON.stringify({ k: apiKey, f: folderId }));
+      var savedCfg = JSON.parse(localStorage.getItem(CFG_KEY) || 'null') || {};
+      if ((apiKey && apiKey.indexOf('VITE_') === -1) || (cdnUrl && cdnUrl.indexOf('VITE_') === -1)) {
+        var merged = {
+          k: (apiKey && apiKey.indexOf('VITE_') === -1) ? apiKey : (savedCfg.k || ''),
+          f: (folderId && folderId.indexOf('VITE_') === -1) ? folderId : (savedCfg.f || ''),
+          c: (cdnUrl && cdnUrl.indexOf('VITE_') === -1) ? cdnUrl : (savedCfg.c || '')
+        };
+        localStorage.setItem(CFG_KEY, JSON.stringify(merged));
+        apiKey = merged.k;
+        folderId = merged.f;
+        cdnUrl = merged.c;
         if (window.history && window.history.replaceState && location.search) {
           window.history.replaceState(null, '', '/legacy.html');
         }
       } else {
-        var savedCfg = JSON.parse(localStorage.getItem(CFG_KEY) || 'null');
-        if (savedCfg) {
-          if (!apiKey) apiKey = savedCfg.k || '';
-          if (!folderId) folderId = savedCfg.f || '';
-        }
+        if (!apiKey) apiKey = savedCfg.k || '';
+        if (!folderId) folderId = savedCfg.f || '';
+        if (!cdnUrl) cdnUrl = savedCfg.c || '';
       }
     } catch (e) {}
+    cdnUrl = String(cdnUrl || '').replace(/\/+$/, '');
 
     var statusEl = document.getElementById('status');
     var booksEl = document.getElementById('books');
@@ -545,7 +554,7 @@
       return manualOfflineMode || !navigator.onLine;
     }
 
-    if (!apiKey || !folderId) {
+    if (!cdnUrl && (!apiKey || !folderId)) {
       statusEl.className = 'spin err';
       statusEl.innerHTML = 'Library not configured yet. Open StorySprout from the main link once while connected to Wi-Fi.';
       return;
@@ -555,9 +564,17 @@
       return 'https://drive.usercontent.google.com/download?id=' + encodeURIComponent(id) + '&export=download&confirm=t';
     }
 
+    function isCdnMediaUrl(u) {
+      var s = String(u || '');
+      if (!s) return false;
+      if (cdnUrl && s.lastIndexOf(cdnUrl, 0) === 0) return true;
+      return /^https?:\/\//i.test(s) && s.indexOf('googleapis.com') === -1 && s.indexOf('google.com') === -1;
+    }
+
     function extractDriveId(idOrUrl) {
       var s = String(idOrUrl || '');
-      if (!s) return '';
+      if (!s || isCdnMediaUrl(s)) return '';
+      if (/_p\d+$/.test(s)) return ''; // split R2 MP3 part has no direct single Drive file
       if (/^[a-zA-Z0-9_-]{15,80}$/.test(s)) return s;
       var m1 = s.match(/\/files\/([a-zA-Z0-9_-]{10,80})/);
       if (m1) return m1[1];
@@ -567,14 +584,18 @@
     }
 
     function candidateMediaUrls(fileId, fallbackUrl) {
-      var fid = extractDriveId(fileId) || extractDriveId(fallbackUrl);
       var urls = [];
+      // 1. Primary: Cloudflare R2 / custom CDN URL if present (zero rate limits, instant CORS!)
+      if (isCdnMediaUrl(fallbackUrl)) {
+        urls.push(fallbackUrl);
+      }
+      var fid = extractDriveId(fileId) || extractDriveId(fallbackUrl);
       if (fid) {
-        // 1. Google's direct download CDN (supports CORS Access-Control-Allow-Origin: * and avoids googleapis.com 403 bot blocks)
+        // 2. Google's direct download CDN
         urls.push('https://drive.usercontent.google.com/download?id=' + encodeURIComponent(fid) + '&export=download&confirm=t');
-        // 2. Same-origin Vercel Edge streaming proxy (/api/media)
+        // 3. Same-origin Vercel Edge streaming proxy (/api/media)
         urls.push('/api/media?id=' + encodeURIComponent(fid));
-        // 3. Drive v3 API fallback
+        // 4. Drive v3 API fallback
         if (apiKey) {
           urls.push(API + '/' + encodeURIComponent(fid) + '?alt=media&key=' + encodeURIComponent(apiKey) + '&acknowledgeAbuse=true');
         }
@@ -1207,10 +1228,11 @@
       return null;
     }
 
-    function saveCachedCatalog(list) {
+    function saveCachedCatalog(list, sourceTag) {
       try {
         localStorage.setItem(CATALOG_KEY, JSON.stringify({
           savedAt: (new Date()).getTime(),
+          source: sourceTag || 'drive',
           books: list
         }));
       } catch (e) {}
@@ -1237,19 +1259,13 @@
       launch();
     }
 
-    function syncFromDrive(isBackground) {
-      if (isSyncing || isOfflineActive()) return;
-      isSyncing = true;
-      if (syncBtn) {
-        syncBtn.disabled = true;
-        syncBtn.innerHTML = 'Syncing&hellip;';
+    function syncFromGoogleDriveFallback() {
+      if (!apiKey || !folderId) {
+        isSyncing = false;
+        if (syncBtn) { syncBtn.disabled = false; syncBtn.innerHTML = '&#8635; Sync'; }
+        if (!books.length) showError();
+        return;
       }
-      if (!isBackground && !books.length) {
-        statusEl.style.display = 'block';
-        statusEl.className = 'spin';
-        statusEl.innerHTML = 'Syncing your library from Google Drive (first time only)&hellip;';
-      }
-
       listFolder(folderId, function (err, root) {
         if (err) {
           isSyncing = false;
@@ -1303,11 +1319,48 @@
 
           if (freshBooks.length > 0 || !books.length) {
             books = freshBooks;
-            if (freshBooks.length > 0) saveCachedCatalog(freshBooks);
+            if (freshBooks.length > 0) saveCachedCatalog(freshBooks, 'drive');
             if (!current) renderLibrary();
           }
         });
       });
+    }
+
+    function syncFromDrive(isBackground) {
+      if (isSyncing || isOfflineActive()) return;
+      isSyncing = true;
+      if (syncBtn) {
+        syncBtn.disabled = true;
+        syncBtn.innerHTML = 'Syncing&hellip;';
+      }
+      if (!isBackground && !books.length) {
+        statusEl.style.display = 'block';
+        statusEl.className = 'spin';
+        statusEl.innerHTML = cdnUrl
+          ? 'Loading library catalog from Cloud CDN&hellip;'
+          : 'Syncing your library from Google Drive (first time only)&hellip;';
+      }
+
+      // Fast path: 1-request Cloudflare R2 CDN catalog.json (zero Google Drive API calls!)
+      if (cdnUrl) {
+        xhrJSON(cdnUrl + '/catalog.json?t=' + (new Date()).getTime(), function (data) {
+          if (data && data.books && data.books.length) {
+            isSyncing = false;
+            if (syncBtn) { syncBtn.disabled = false; syncBtn.innerHTML = '&#8635; Sync'; }
+            books = data.books;
+            saveCachedCatalog(data.books, cdnUrl);
+            if (!current) renderLibrary();
+            return;
+          }
+          syncFromGoogleDriveFallback();
+        }, function () {
+          // If R2 catalog.json isn't uploaded yet, seamlessly fall back to Google Drive
+          syncFromGoogleDriveFallback();
+        });
+        return;
+      }
+
+      syncFromGoogleDriveFallback();
     }
 
     function showError() {
@@ -2496,7 +2549,7 @@
           pm.className = isLocal ? 'playmode local' : 'playmode';
           pm.innerHTML = isLocal
             ? '&#10003; Playing 100% offline from iPad storage'
-            : '&#9729; Streaming from Google Drive';
+            : (isCdnMediaUrl(srcUrl) ? '&#9729; Streaming from Cloud CDN' : '&#9729; Streaming from Google Drive');
         }
         audioEl.src = srcUrl;
         if (resumeTime && resumeTime > 0) {
@@ -2649,7 +2702,8 @@
         if (!current) renderLibrary();
       });
       var ageMs = (new Date()).getTime() - (cached.savedAt || 0);
-      if (!isOfflineActive() && ageMs > 24 * 3600 * 1000) {
+      var needsCdnUpgrade = cdnUrl && cached.source !== cdnUrl;
+      if (!isOfflineActive() && (needsCdnUpgrade || ageMs > 24 * 3600 * 1000)) {
         syncFromDrive(true);
       }
     } else {
