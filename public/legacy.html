@@ -419,7 +419,233 @@
       .chapters-col { float: left; width: 58%; }
       .detail h2 { margin-top: 4px; }
     }
+
+    .diag-backdrop {
+      display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(15, 23, 42, 0.65); z-index: 9999; padding: 16px;
+    }
+    .diag-modal {
+      max-width: 680px; margin: 12px auto; background: #ffffff; border-radius: 14px;
+      padding: 14px; box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+    }
+    .diag-head { overflow: hidden; margin-bottom: 8px; }
+    .diag-head strong { float: left; font-size: 16px; line-height: 32px; color: #0f172a; }
+    .diag-close {
+      float: right; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a;
+      border-radius: 8px; padding: 5px 12px; font-size: 14px; font-weight: bold;
+    }
+    .diag-bar { margin-bottom: 8px; }
+    .diag-btn {
+      display: inline-block; margin: 0 6px 6px 0; padding: 7px 12px; border-radius: 8px;
+      border: 1px solid #cbd5e1; background: #f1f5f9; color: #0f172a; font-size: 13px; font-weight: bold;
+    }
+    .diag-btn.pri { background: #16a34a; border-color: #15803d; color: #ffffff; }
+    .diag-status { font-size: 12px; color: #475569; margin-bottom: 6px; min-height: 16px; }
+    .diag-area {
+      width: 100%; height: 270px; box-sizing: border-box; font-family: monospace;
+      font-size: 11px; line-height: 1.4; padding: 8px; border: 1px solid #cbd5e1;
+      border-radius: 8px; background: #0f172a; color: #e2e8f0; -webkit-overflow-scrolling: touch;
+    }
   </style>
+  <script>
+  /* SSLog: tiny ES5 diagnostics logger for iOS 9 Safari.
+     - Keeps the last 300 entries on the device (localStorage) for the Diagnostics panel.
+     - Queues info/warn/error entries and ships them in batches to the log collector
+       (Cloudflare Worker + D1) whenever the iPad is online and Offline Mode is off.
+     - Captures uncaught JS errors and AppCache problems automatically. */
+  (function () {
+    var ENDPOINT = 'https://storysprout-logs.storysprout.workers.dev/log';
+    var VERSION = 'legacy-2026.12.14';
+    var BUF_KEY = 'ss_log_buf_v1';
+    var Q_KEY = 'ss_log_q_v1';
+    var DEV_KEY = 'ss_device_id';
+    var MAX_BUF = 300;
+    var MAX_Q = 250;
+    var LEVEL_RANK = { debug: 0, info: 1, warn: 2, error: 3 };
+
+    function rid(n) {
+      var s = '', c = 'abcdefghijkmnpqrstuvwxyz23456789';
+      for (var i = 0; i < n; i++) s += c.charAt(Math.floor(Math.random() * c.length));
+      return s;
+    }
+    function load(key) {
+      try { return JSON.parse(localStorage.getItem(key) || '[]') || []; } catch (e) { return []; }
+    }
+    function save(key, arr) {
+      try { localStorage.setItem(key, JSON.stringify(arr)); }
+      catch (e) {
+        // Storage full: drop the oldest half and try once more
+        try { localStorage.setItem(key, JSON.stringify(arr.slice(Math.floor(arr.length / 2)))); } catch (e2) {}
+      }
+    }
+
+    var deviceId = '';
+    try {
+      deviceId = localStorage.getItem(DEV_KEY) || '';
+      if (!deviceId) { deviceId = 'ipad-' + rid(8); localStorage.setItem(DEV_KEY, deviceId); }
+    } catch (e) { deviceId = 'nostore-' + rid(8); }
+    var sessionId = rid(10);
+    var buf = load(BUF_KEY);
+    var queue = load(Q_KEY);
+    var baseCtx = {};
+    var lastSig = '', lastSigAt = 0, dupCount = 0;
+    var flushing = false;
+
+    function safeStr(v, max) {
+      var s;
+      if (v === undefined || v === null) return '';
+      if (typeof v === 'string') s = v;
+      else { try { s = JSON.stringify(v); } catch (e) { s = String(v); } }
+      return s.length > max ? s.substring(0, max) + '...' : s;
+    }
+    function scrub(u) {
+      // Never ship API keys inside URLs
+      return String(u || '').replace(/([?&](key|k|token|access_token)=)[^&]*/gi, '$1***');
+    }
+
+    function record(level, event, msg, ctx) {
+      try {
+        var now = new Date();
+        var sig = level + '|' + event + '|' + msg;
+        if (sig === lastSig && now.getTime() - lastSigAt < 10000) {
+          dupCount++;
+          lastSigAt = now.getTime();
+          return;
+        }
+        if (dupCount > 0 && buf.length) {
+          buf[buf.length - 1].repeat = dupCount;
+        }
+        lastSig = sig; lastSigAt = now.getTime(); dupCount = 0;
+
+        var c = {};
+        var k;
+        for (k in baseCtx) if (baseCtx.hasOwnProperty(k)) c[k] = baseCtx[k];
+        if (ctx) for (k in ctx) if (ctx.hasOwnProperty(k) && k !== 'stack') c[k] = ctx[k];
+        c.online = navigator.onLine;
+
+        var entry = {
+          ts: now.toISOString ? now.toISOString() : String(now),
+          level: level,
+          event: safeStr(event, 80),
+          msg: scrub(safeStr(msg, 1500)),
+          stack: ctx && ctx.stack ? safeStr(ctx.stack, 3000) : undefined,
+          url: scrub(location.pathname + location.hash),
+          ctx: scrub(safeStr(c, 3000))
+        };
+        buf.push(entry);
+        if (buf.length > MAX_BUF) buf = buf.slice(buf.length - MAX_BUF);
+        save(BUF_KEY, buf);
+
+        if (LEVEL_RANK[level] >= 1) {
+          queue.push(entry);
+          if (queue.length > MAX_Q) queue = queue.slice(queue.length - MAX_Q);
+          save(Q_KEY, queue);
+          if (level === 'error') setTimeout(flush, 1500);
+        }
+        if (window.console && console.log) {
+          try { console.log('[SSLog]', level, event, msg); } catch (e) {}
+        }
+      } catch (e) {}
+    }
+
+    function isManualOffline() {
+      try { return localStorage.getItem('ss_legacy_offline_mode') === '1'; } catch (e) { return false; }
+    }
+
+    function flush(cb) {
+      if (flushing || !queue.length || !navigator.onLine || isManualOffline()) { if (cb) cb(false); return; }
+      flushing = true;
+      var batch = queue.slice(0, 50);
+      var body = JSON.stringify({
+        app: 'legacy', version: VERSION, device: deviceId, session: sessionId,
+        ua: navigator.userAgent, entries: batch
+      });
+      var done = false;
+      function finish(ok) {
+        if (done) return;
+        done = true;
+        flushing = false;
+        if (ok) {
+          queue = queue.slice(batch.length);
+          save(Q_KEY, queue);
+          if (queue.length) setTimeout(flush, 500);
+        }
+        if (cb) cb(ok);
+      }
+      try {
+        var x = new XMLHttpRequest();
+        x.open('POST', ENDPOINT, true);
+        // text/plain keeps this a "simple" CORS request: no preflight on iOS 9
+        x.setRequestHeader('Content-Type', 'text/plain');
+        x.timeout = 15000;
+        x.onreadystatechange = function () {
+          if (x.readyState === 4) finish(x.status >= 200 && x.status < 300);
+        };
+        x.onerror = function () { finish(false); };
+        x.ontimeout = function () { finish(false); };
+        x.send(body);
+      } catch (e) { finish(false); }
+    }
+
+    window.SSLog = {
+      debug: function (e, m, c) { record('debug', e, m, c); },
+      info: function (e, m, c) { record('info', e, m, c); },
+      warn: function (e, m, c) { record('warn', e, m, c); },
+      error: function (e, m, c) { record('error', e, m, c); },
+      setContext: function (obj) { for (var k in obj) if (obj.hasOwnProperty(k)) baseCtx[k] = obj[k]; },
+      flush: flush,
+      entries: function () { return buf.slice(); },
+      pending: function () { return queue.length; },
+      deviceId: function () { return deviceId; },
+      sessionId: function () { return sessionId; },
+      version: VERSION,
+      clear: function () { buf = []; save(BUF_KEY, buf); },
+      report: function () {
+        var lines = [
+          'StorySprout iPad diagnostics',
+          'Device: ' + deviceId + '  Session: ' + sessionId + '  Version: ' + VERSION,
+          'UA: ' + navigator.userAgent,
+          'Online: ' + navigator.onLine + '  Pending upload: ' + queue.length,
+          'Context: ' + safeStr(baseCtx, 800),
+          ''
+        ];
+        for (var i = buf.length - 1; i >= 0 && i >= buf.length - 120; i--) {
+          var b = buf[i];
+          lines.push('[' + b.ts + '] ' + b.level.toUpperCase() + ' ' + b.event + ': ' + b.msg + (b.repeat ? ' (x' + (b.repeat + 1) + ')' : ''));
+        }
+        return lines.join('\n');
+      }
+    };
+
+    window.onerror = function (message, source, line, col, err) {
+      record('error', 'js_error', String(message), {
+        source: scrub(source), line: line, col: col,
+        stack: err && err.stack ? String(err.stack) : ''
+      });
+      return false;
+    };
+
+    if (window.applicationCache) {
+      try {
+        var ac = window.applicationCache;
+        ac.addEventListener('error', function () {
+          // Normal when offline; only interesting when the device thinks it's online
+          if (navigator.onLine) record('warn', 'appcache_error', 'AppCache update failed while online', { status: ac.status });
+        }, false);
+        ac.addEventListener('obsolete', function () { record('warn', 'appcache_obsolete', 'AppCache manifest returned 404/410', {}); }, false);
+        ac.addEventListener('cached', function () { record('info', 'appcache_cached', 'App saved for offline use (first time)', {}); }, false);
+        ac.addEventListener('updateready', function () { record('info', 'appcache_updated', 'New app version downloaded', {}); }, false);
+      } catch (e) {}
+    }
+
+    window.addEventListener('online', function () { record('info', 'network_online', 'Device came online', {}); setTimeout(flush, 3000); }, false);
+    window.addEventListener('offline', function () { record('info', 'network_offline', 'Device went offline', {}); }, false);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) flush(); }, false);
+    window.addEventListener('pagehide', function () { flush(); }, false);
+    setTimeout(flush, 8000);
+    setInterval(function () { if (queue.length) flush(); }, 90000);
+  })();
+  </script>
 </head>
 <body>
   <div class="topbar" id="topbar">
@@ -446,14 +672,35 @@
         <button class="fpill on" id="filterAllBtn" type="button">All Books</button>
         <button class="fpill" id="filterOfflineBtn" type="button">&#10003; Downloaded (0)</button>
         <button class="fpill" id="liteToggleBtn" type="button">&#9889; Fast Covers</button>
+        <button class="fpill" id="diagOpenBtn" type="button">Logs</button>
       </div>
       <div class="spin" id="status">Loading your library&hellip;</div>
       <div class="books" id="books"></div>
     </div>
     <div class="detail" id="detailView"></div>
+    <div style="text-align:center;padding:18px 0 8px;font-size:12px;color:#94a3b8">
+      <a href="#logs" id="diagFooterLink" style="color:#64748b;text-decoration:underline">Diagnostics &amp; Error Logs</a>
+    </div>
   </div>
 
   <div class="resume" id="resumeBar">&#9658; Tap to resume playback</div>
+
+  <div class="diag-backdrop" id="diagBackdrop">
+    <div class="diag-modal">
+      <div class="diag-head">
+        <strong>iPad Diagnostics &amp; Logs</strong>
+        <button class="diag-close" id="diagCloseBtn" type="button">Close</button>
+      </div>
+      <div class="diag-bar">
+        <button class="diag-btn pri" id="diagSendBtn" type="button">Send Logs to Cloud</button>
+        <button class="diag-btn" id="diagRefreshBtn" type="button">Refresh</button>
+        <button class="diag-btn" id="diagSelectBtn" type="button">Select All</button>
+        <button class="diag-btn" id="diagClearBtn" type="button">Clear</button>
+      </div>
+      <div class="diag-status" id="diagStatus"></div>
+      <textarea class="diag-area" id="diagText" readonly></textarea>
+    </div>
+  </div>
 
   <script>
   (function () {
@@ -521,6 +768,15 @@
       }
     } catch (e) {}
     cdnUrl = String(cdnUrl || '').replace(/\/+$/, '');
+    // Built-in default so Home Screen bookmarks of /legacy.html (with older saved
+    // settings) still pick up the Cloudflare mirror. Falls back to Drive on failure.
+    var DEFAULT_CDN_URL = 'https://pub-e0e65d50b84d4418b9f6dd9004854234.r2.dev';
+    if (!cdnUrl) cdnUrl = DEFAULT_CDN_URL;
+
+    var log = window.SSLog || { debug: function () {}, info: function () {}, warn: function () {}, error: function () {}, setContext: function () {} };
+    function errMsg(e) { return e ? (e.message || e.name || String(e)) : 'unknown'; }
+    function hostOf(u) { var m = String(u || '').match(/^https?:\/\/([^\/?#]+)/); return m ? m[1] : (String(u || '').indexOf('blob:') === 0 ? 'blob' : (String(u || '').indexOf('data:') === 0 ? 'data-url' : 'relative')); }
+    log.setContext({ cdn: !!cdnUrl, drive: !!(apiKey && folderId), screen: (window.screen ? screen.width + 'x' + screen.height : '') });
 
     var statusEl = document.getElementById('status');
     var booksEl = document.getElementById('books');
@@ -553,6 +809,14 @@
     function isOfflineActive() {
       return manualOfflineMode || !navigator.onLine;
     }
+
+    log.setContext({ offlineMode: manualOfflineMode, liteCovers: liteCoversMode });
+    log.info('boot', 'Legacy player started', {
+      appcache: window.applicationCache ? window.applicationCache.status : 'none',
+      standalone: !!navigator.standalone,
+      idb: !!window.indexedDB,
+      websql: !!window.openDatabase
+    });
 
     if (!cdnUrl && (!apiKey || !folderId)) {
       statusEl.className = 'spin err';
@@ -691,13 +955,17 @@
         db.transaction(function (tx) {
           tx.executeSql('CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, kind TEXT, val TEXT)');
         }, function (err) {
+          log.error('websql_init_failed', 'WebSQL init failed: ' + (err && err.message ? err.message : 'SQL error'), { code: err && err.code });
           cb(new Error('Could not initialize iPad database: ' + (err && err.message ? err.message : 'SQL error')));
         }, function () {
           sqlDb = db;
           useWebSql = true;
+          log.setContext({ storage: 'websql' });
+          log.info('storage_backend', 'Using WebSQL for offline storage', {});
           cb(null, sqlDb);
         });
       } catch (ex) {
+        log.error('websql_init_failed', 'WebSQL open threw: ' + errMsg(ex), { name: ex && ex.name, stack: ex && ex.stack });
         cb(ex);
       }
     }
@@ -757,6 +1025,7 @@
               return;
             }
             // IndexedDB refused to create object store -> switch seamlessly to WebSQL!
+            log.warn('idb_fallback', 'IndexedDB missing object store after upgrade; switching to WebSQL', { version: db.version });
             idbOpening = false;
             var waiters = idbWaiters.slice(0);
             idbWaiters = [];
@@ -770,10 +1039,13 @@
             idbInstance = null;
           };
           idbInstance = db;
+          log.setContext({ storage: 'indexeddb' });
           flushIdbWaiters(null, db);
         };
         req.onerror = function () {
           // Fall back to WebSQL if IndexedDB is blocked or broken on this iOS build
+          var reqErr = req.error;
+          log.warn('idb_fallback', 'IndexedDB open failed; switching to WebSQL: ' + errMsg(reqErr), { name: reqErr && reqErr.name });
           idbOpening = false;
           var waiters = idbWaiters.slice(0);
           idbWaiters = [];
@@ -782,6 +1054,7 @@
           });
         };
       } catch (err) {
+        log.warn('idb_fallback', 'IndexedDB open threw; switching to WebSQL: ' + errMsg(err), { name: err && err.name, stack: err && err.stack });
         idbOpening = false;
         var waiters2 = idbWaiters.slice(0);
         idbWaiters = [];
@@ -817,6 +1090,7 @@
             setTimeout(function () { saveViaWebSql(key, meta, payload, cb, true); }, 350);
             return;
           }
+          log.error('offline_save_failed', 'WebSQL save failed: ' + (sqlErr && sqlErr.message ? sqlErr.message : 'quota?'), { key: key, code: sqlErr && sqlErr.code, bytes: encoded.length, backend: 'websql' });
           cb(new Error(sqlErr && sqlErr.message ? sqlErr.message : 'iPad storage quota full'));
         }, function () {
           recordMetaIfChapter(key, meta);
@@ -847,9 +1121,11 @@
             }
             var rawErr = (req && req.error) || tx.error;
             var msg = rawErr ? ((rawErr.name || 'Error') + ': ' + (rawErr.message || '')) : 'iPad storage full or blocked';
+            log.error('offline_save_failed', 'IndexedDB save failed: ' + msg, { key: key, name: rawErr && rawErr.name, bytes: payload && (payload.byteLength || payload.length), backend: 'indexeddb' });
             cb(new Error(msg));
           };
         } catch (ex) {
+          log.warn('idb_tx_threw', 'IndexedDB transaction threw: ' + errMsg(ex), { key: key, name: ex && ex.name, retried: !!retried, stack: ex && ex.stack });
           if (!retried && ex && (ex.name === 'NotFoundError' || ex.name === 'InvalidStateError')) {
             try { db.close(); } catch (cErr) {}
             idbInstance = null;
@@ -1155,12 +1431,16 @@
         } else if ((x.status === 429 || x.status >= 500 || x.status === 0) && tries < 2) {
           setTimeout(function () { xhrJSON(url, ok, fail, tries + 1); }, 800 * (tries + 1));
         } else {
+          log.warn('xhr_json_failed', 'GET ' + hostOf(url) + ' failed: HTTP ' + x.status, { url: String(url).split('?')[0], status: x.status, tries: tries + 1 });
           fail(new Error('HTTP ' + x.status));
         }
       };
       x.onerror = function () {
         if (tries < 2) setTimeout(function () { xhrJSON(url, ok, fail, tries + 1); }, 800 * (tries + 1));
-        else fail(new Error('network'));
+        else {
+          log.warn('xhr_json_failed', 'GET ' + hostOf(url) + ' network error/timeout', { url: String(url).split('?')[0], tries: tries + 1 });
+          fail(new Error('network'));
+        }
       };
       x.ontimeout = x.onerror;
       x.send();
@@ -1345,6 +1625,7 @@
       if (cdnUrl) {
         xhrJSON(cdnUrl + '/catalog.json?t=' + (new Date()).getTime(), function (data) {
           if (data && data.books && data.books.length) {
+            log.info('catalog_loaded', 'Library loaded from Cloudflare CDN (' + data.books.length + ' books)', { source: 'cdn', books: data.books.length, updatedAt: data.updatedAt });
             isSyncing = false;
             if (syncBtn) { syncBtn.disabled = false; syncBtn.innerHTML = '&#8635; Sync'; }
             books = data.books;
@@ -1352,9 +1633,11 @@
             if (!current) renderLibrary();
             return;
           }
+          log.warn('catalog_fallback', 'CDN catalog.json was empty; falling back to Google Drive', {});
           syncFromGoogleDriveFallback();
-        }, function () {
+        }, function (cdnErr) {
           // If R2 catalog.json isn't uploaded yet, seamlessly fall back to Google Drive
+          log.warn('catalog_fallback', 'CDN catalog.json failed (' + errMsg(cdnErr) + '); falling back to Google Drive', {});
           syncFromGoogleDriveFallback();
         });
         return;
@@ -1701,20 +1984,30 @@
       function tryNext() {
         if (aborted) return;
         if (idx >= urls.length) {
+          log.error('download_failed', 'All download sources failed: ' + lastErrMsg, { fileId: fileId, sources: urls.length });
           cb(new Error(lastErrMsg));
           return;
         }
         var targetUrl = urls[idx++];
+        var startedAt = (new Date()).getTime();
+        var loadedBytes = 0;
+        var attemptCtx = function (extra) {
+          var c = { fileId: fileId, host: hostOf(targetUrl), attempt: idx, of: urls.length, loaded: loadedBytes, ms: (new Date()).getTime() - startedAt };
+          for (var k in extra) if (extra.hasOwnProperty(k)) c[k] = extra[k];
+          return c;
+        };
         var x = new XMLHttpRequest();
         currentXhr = x;
         x.open('GET', targetUrl, true);
         x.responseType = 'arraybuffer';
         x.onprogress = function (e) {
           if (aborted) return;
+          if (e) loadedBytes = e.loaded || loadedBytes;
           if (e && e.lengthComputable) {
             if (maxBytes && e.total > maxBytes) {
               aborted = true;
               x.abort();
+              log.warn('download_too_large', 'File exceeds per-chapter limit: ' + fmtBytes(e.total), attemptCtx({ total: e.total }));
               cb(new Error('File is ' + fmtBytes(e.total) + ', exceeding older iPad browser memory (' + fmtBytes(maxBytes) + ' max per chapter).'));
               return;
             }
@@ -1726,6 +2019,7 @@
           if (x.status >= 200 && x.status < 300 && x.response) {
             var buf = x.response;
             if (maxBytes && buf.byteLength > maxBytes) {
+              log.warn('download_too_large', 'Downloaded file too large: ' + fmtBytes(buf.byteLength), attemptCtx({ bytes: buf.byteLength }));
               cb(new Error('File is too large for browser memory.'));
               return;
             }
@@ -1733,20 +2027,24 @@
             try { ct = x.getResponseHeader('Content-Type') || ''; } catch (e) {}
             if (isHtmlPayload(buf, ct)) {
               lastErrMsg = 'Google Drive returned a warning page instead of audio.';
+              log.warn('download_attempt_failed', 'Got an HTML page instead of audio', attemptCtx({ status: x.status, contentType: ct }));
               tryNext();
               return;
             }
+            log.info('download_ok', 'Downloaded ' + fmtBytes(buf.byteLength) + ' from ' + hostOf(targetUrl), attemptCtx({ bytes: buf.byteLength }));
             cb(null, buf, ct);
           } else {
             lastErrMsg = x.status === 403
               ? 'Google Drive temporarily rate-limited downloads (HTTP 403). Wait 1 minute and try again.'
               : ('Download failed (HTTP ' + x.status + ')');
+            log.warn('download_attempt_failed', 'HTTP ' + x.status + ' from ' + hostOf(targetUrl), attemptCtx({ status: x.status }));
             tryNext();
           }
         };
         x.onerror = function () {
           if (aborted) return;
           lastErrMsg = 'Network or Google Drive CORS block while downloading.';
+          log.warn('download_attempt_failed', 'Network/CORS error from ' + hostOf(targetUrl), attemptCtx({ status: x.status }));
           tryNext();
         };
         x.send();
@@ -1994,6 +2292,7 @@
     function showOfflineNotice(msg, isWarn) {
       offlineNoticeMsg = msg || '';
       offlineNoticeWarn = !!isWarn;
+      if (msg) log[isWarn ? 'warn' : 'info']('notice_shown', msg, { book: current ? current.title : null });
       var el = document.getElementById('offlineMsg');
       if (el) {
         el.style.display = msg ? 'block' : 'none';
@@ -2015,6 +2314,11 @@
       var box = document.getElementById('playErrBox');
       if (!box) return;
       if (!msg) { box.style.display = 'none'; box.innerHTML = ''; return; }
+      log.warn('play_error_shown', msg, {
+        book: current ? current.title : null,
+        chapter: currentChapter,
+        retryable: !!allowRetry
+      });
       box.style.display = 'block';
       box.innerHTML = esc(msg) + (allowRetry ? ' <button type="button" id="retryPlayBtn">Retry</button>' : '');
       var rb = document.getElementById('retryPlayBtn');
@@ -2147,6 +2451,20 @@
         }
       });
       audioEl.addEventListener('error', function () {
+        var me = audioEl.error;
+        var MEDIA_ERR = { 1: 'ABORTED', 2: 'NETWORK', 3: 'DECODE', 4: 'SRC_NOT_SUPPORTED' };
+        log.error('audio_error', 'Audio element error: ' + (me ? (MEDIA_ERR[me.code] || me.code) : 'unknown'), {
+          code: me ? me.code : null,
+          networkState: audioEl.networkState,
+          readyState: audioEl.readyState,
+          srcHost: hostOf(audioEl.currentSrc || audioEl.src),
+          offlineCopy: !!activeBlobUrl,
+          book: current ? current.title : null,
+          chapter: currentChapter,
+          chapterName: current && current.chapters[currentChapter] ? current.chapters[currentChapter].name : null,
+          at: Math.round(audioEl.currentTime || lastKnownTime || 0),
+          retry: streamRetryCount
+        });
         if (activeBlobUrl && activeOfflineRec && activeOfflineRec.buffer && activeOfflineRec.buffer.byteLength <= MAX_DATA_URL_BYTES) {
           preferDataUrl = true;
           var rec = activeOfflineRec;
@@ -2690,6 +3008,65 @@
       searchBox.addEventListener('input', onSearch);
       searchBox.addEventListener('keyup', onSearch);
     }
+
+    // ---- On-device Diagnostics Viewer ----
+    var diagBackdrop = document.getElementById('diagBackdrop');
+    var diagText = document.getElementById('diagText');
+    var diagStatus = document.getElementById('diagStatus');
+    function refreshDiagView(msg) {
+      if (!diagText) return;
+      log.setContext({ booksLoaded: books.length, booksOffline: countDownloadedBooks(), offlineMode: manualOfflineMode });
+      diagText.value = window.SSLog && window.SSLog.report ? window.SSLog.report() : 'Logger unavailable';
+      if (diagStatus) {
+        var pend = window.SSLog && window.SSLog.pending ? window.SSLog.pending() : 0;
+        diagStatus.innerHTML = esc(msg || ('Device ID: ' + (window.SSLog ? window.SSLog.deviceId() : '?') + ' | Queued for upload: ' + pend));
+      }
+    }
+    function openDiagModal(ev) {
+      if (ev && ev.preventDefault) ev.preventDefault();
+      if (!diagBackdrop) return;
+      diagBackdrop.style.display = 'block';
+      refreshDiagView('');
+    }
+    function closeDiagModal() {
+      if (diagBackdrop) diagBackdrop.style.display = 'none';
+    }
+    var diagOpenBtn = document.getElementById('diagOpenBtn');
+    var diagFooterLink = document.getElementById('diagFooterLink');
+    var diagCloseBtn = document.getElementById('diagCloseBtn');
+    var diagSendBtn = document.getElementById('diagSendBtn');
+    var diagRefreshBtn = document.getElementById('diagRefreshBtn');
+    var diagSelectBtn = document.getElementById('diagSelectBtn');
+    var diagClearBtn = document.getElementById('diagClearBtn');
+    if (diagOpenBtn) diagOpenBtn.onclick = openDiagModal;
+    if (diagFooterLink) diagFooterLink.onclick = openDiagModal;
+    if (diagCloseBtn) diagCloseBtn.onclick = closeDiagModal;
+    if (diagRefreshBtn) diagRefreshBtn.onclick = function () { refreshDiagView('Refreshed.'); };
+    if (diagSelectBtn) diagSelectBtn.onclick = function () {
+      if (!diagText) return;
+      try {
+        diagText.focus();
+        diagText.setSelectionRange(0, diagText.value.length);
+      } catch (e) { try { diagText.select(); } catch (e2) {} }
+      refreshDiagView('Selected all text — tap Copy if needed.');
+    };
+    if (diagClearBtn) diagClearBtn.onclick = function () {
+      if (window.SSLog && window.SSLog.clear) window.SSLog.clear();
+      refreshDiagView('Cleared local log view.');
+    };
+    if (diagSendBtn) diagSendBtn.onclick = function () {
+      if (isOfflineActive()) {
+        refreshDiagView('Turn off Offline Mode and connect to Wi-Fi first to upload logs.');
+        return;
+      }
+      log.info('manual_log_upload', 'User tapped Send Logs to Cloud', { booksLoaded: books.length, booksOffline: countDownloadedBooks() });
+      refreshDiagView('Uploading logs to Cloudflare...');
+      if (window.SSLog && window.SSLog.flush) {
+        window.SSLog.flush(function (ok) {
+          refreshDiagView(ok ? 'Logs uploaded to cloud! Share Device ID ' + window.SSLog.deviceId() + ' to inspect.' : 'Upload failed — check Wi-Fi connection and try again.');
+        });
+      }
+    };
 
     // ---- Boot sequence: Instant 0ms local render -> reconcile IndexedDB -> sync only if online & needed ----
     refreshOfflineModeUI();

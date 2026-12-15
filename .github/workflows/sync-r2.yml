@@ -33,3 +33,12 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           VITE_LEGACY_CDN_URL: ${{ secrets.VITE_LEGACY_CDN_URL }}
         run: node scripts/sync-drive-to-r2.mjs
+
+      - name: Upload sync log file
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-sync-log
+          path: logs/*.log
+          if-no-files-found: ignore
+          retention-days: 30

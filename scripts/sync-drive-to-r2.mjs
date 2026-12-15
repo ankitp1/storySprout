@@ -55,6 +55,63 @@ const PUBLIC_CDN_URL = (process.env.VITE_LEGACY_CDN_URL || '').replace(/\/+$/, '
 const MAX_IPAD_MP3_BYTES = 58 * 1024 * 1024; // Split MP3s larger than 58 MB
 const TARGET_PART_BYTES = 42 * 1024 * 1024;  // ~42 MB per split part
 
+// ============================================================================
+// Structured logging: console + local log file + remote log collector
+// ============================================================================
+const LOG_ENDPOINT = process.env.LOG_ENDPOINT || 'https://storysprout-logs.storysprout.workers.dev/log';
+const RUN_ID = `sync-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+const LOG_DIR = path.resolve(process.cwd(), 'logs');
+const LOG_FILE = path.join(LOG_DIR, `${RUN_ID}.log`);
+const remoteQueue = [];
+const runStats = { books: 0, uploaded: 0, skipped: 0, failedBooks: [], warnings: 0, errors: 0 };
+
+function writeLogLine(level, event, msg, ctx) {
+  const entry = { ts: new Date().toISOString(), level, event, msg, ctx: ctx || undefined };
+  const line = `[${entry.ts}] ${level.toUpperCase().padEnd(5)} ${event}: ${msg}${ctx ? ' ' + JSON.stringify(ctx) : ''}`;
+  (level === 'error' ? console.error : level === 'warn' ? console.warn : console.log)(
+    level === 'info' ? msg : line
+  );
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch { /* ignore */ }
+  if (level === 'warn') runStats.warnings++;
+  if (level === 'error') runStats.errors++;
+  // Only ship warnings/errors + run milestones to keep the remote log useful
+  if (level !== 'debug' && (level !== 'info' || (ctx && ctx.remote))) {
+    remoteQueue.push({ ...entry, stack: ctx && ctx.stack, ctx: ctx ? JSON.stringify(ctx) : undefined });
+  }
+}
+
+const log = {
+  info: (event, msg, ctx) => writeLogLine('info', event, msg, ctx),
+  warn: (event, msg, ctx) => writeLogLine('warn', event, msg, ctx),
+  error: (event, msg, ctx) => writeLogLine('error', event, msg, ctx),
+};
+
+async function flushRemoteLogs() {
+  if (!LOG_ENDPOINT || remoteQueue.length === 0) return;
+  while (remoteQueue.length) {
+    const entries = remoteQueue.splice(0, 100);
+    try {
+      await fetch(LOG_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({
+          app: 'sync',
+          version: process.env.GITHUB_SHA ? process.env.GITHUB_SHA.slice(0, 7) : 'local',
+          device: process.env.GITHUB_ACTIONS ? 'github-actions' : `local-${os.hostname()}`,
+          session: RUN_ID,
+          ua: `node/${process.version} ${process.platform}`,
+          entries,
+        }),
+      });
+    } catch {
+      // Logging must never break the sync
+    }
+  }
+}
+
 function validateEnv() {
   const missing = [];
   if (!DRIVE_FOLDER_ID) missing.push('VITE_GOOGLE_DRIVE_FOLDER_ID');
@@ -177,25 +234,27 @@ async function ensureBucketCors() {
       contentType: 'application/xml',
     });
     if (res.ok) {
-      console.log('✓ Configured Cloudflare R2 CORS headers automatically.');
+      log.info('cors', '✓ Configured Cloudflare R2 CORS headers automatically.');
     } else {
-      console.warn(`Note: Could not auto-set bucket CORS (HTTP ${res.status}); ensure CORS allows GET/HEAD from * in R2 settings.`);
+      // Expected with an "Object Read & Write" token; CORS is configured once in the dashboard.
+      log.info('cors', `Note: bucket CORS not changed (HTTP ${res.status}); using existing bucket CORS settings.`);
     }
   } catch (err) {
-    console.warn('Note: Skipping auto-CORS configuration:', err.message);
+    log.info('cors', `Note: Skipping auto-CORS configuration: ${describeError(err)}`);
   }
 }
 
 async function r2HeadSize(objectKey) {
-  const res = await r2Request('HEAD', objectKey);
-  if (res.status === 200) {
-    return Number(res.headers.get('content-length') || 0);
-  }
-  return null;
+  return withRetry(`R2 HEAD ${objectKey}`, async () => {
+    const res = await r2Request('HEAD', objectKey);
+    if (res.status === 200) return Number(res.headers.get('content-length') || 0);
+    if (res.status === 404) return null;
+    throw new Error(`HTTP ${res.status}`);
+  });
 }
 
 async function r2Put(objectKey, buffer, contentType, cacheControl = 'public, max-age=31536000, immutable') {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  return withRetry(`R2 PUT ${objectKey}`, async () => {
     const res = await r2Request('PUT', objectKey, {
       body: buffer,
       contentType,
@@ -203,11 +262,32 @@ async function r2Put(objectKey, buffer, contentType, cacheControl = 'public, max
     });
     if (res.ok) return;
     const text = await res.text().catch(() => '');
-    if (attempt === 2) {
-      throw new Error(`R2 PUT ${objectKey} failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+  });
+}
+
+/** Retries network errors (EPIPE, ECONNRESET, timeouts) and HTTP failures with backoff. */
+async function withRetry(label, fn, attempts = 5) {
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const detail = describeError(err);
+      if (attempt < attempts) {
+        log.warn('retry', `${label} failed (attempt ${attempt}/${attempts}): ${detail}`, { label, attempt });
+        await new Promise((r) => setTimeout(r, Math.min(30000, 1500 * 2 ** (attempt - 1))));
+      }
     }
-    await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
   }
+  throw new Error(`${label} failed after ${attempts} attempts: ${describeError(lastErr)}`);
+}
+
+function describeError(err) {
+  if (!err) return 'unknown error';
+  const cause = err.cause ? ` (cause: ${err.cause.code || ''} ${err.cause.message || err.cause})` : '';
+  return `${err.message || err}${cause}`;
 }
 
 // ============================================================================
@@ -220,7 +300,7 @@ function naturalCompare(a, b) {
 async function listDriveFolder(folderId) {
   const q = `'${folderId}' in parents and (mimeType='application/vnd.google-apps.folder' or mimeType contains 'audio/' or mimeType contains 'image/') and trashed=false`;
   const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&key=${encodeURIComponent(GOOGLE_API_KEY)}&fields=${encodeURIComponent('files(id,name,mimeType,size)')}&pageSize=500&orderBy=name`;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  return withRetry(`Drive list ${folderId}`, async () => {
     const res = await fetch(url);
     if (res.ok) {
       const data = await res.json();
@@ -238,9 +318,9 @@ async function listDriveFolder(folderId) {
         .sort((a, b) => naturalCompare(a.name, b.name));
       return { audio, images, folders };
     }
-    if (attempt === 3) throw new Error(`Drive list failed for ${folderId}: HTTP ${res.status}`);
-    await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
-  }
+    const text = await res.text().catch(() => '');
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }, 4);
 }
 
 async function downloadDriveFile(fileId) {
@@ -263,10 +343,11 @@ async function downloadDriveFile(fileId) {
       } catch (err) {
         lastErr = err;
       }
+      log.warn('drive_download_retry', `Drive download ${fileId} failed via ${new URL(url).host} (try ${retry + 1}/3): ${describeError(lastErr)}`, { fileId, host: new URL(url).host });
       await new Promise((r) => setTimeout(r, 1200 * (retry + 1)));
     }
   }
-  throw new Error(`Could not download Drive file ${fileId}: ${lastErr ? lastErr.message : 'unknown error'}`);
+  throw new Error(`Could not download Drive file ${fileId}: ${describeError(lastErr)}`);
 }
 
 // ============================================================================
@@ -471,11 +552,13 @@ async function uploadSplitMp3Parts(af, fullBuf, mime) {
 
 async function loadExistingCatalogMap() {
   const map = new Map();
+  const booksById = new Map();
   try {
     const res = await fetch(`${PUBLIC_CDN_URL}/catalog.json?t=${Date.now()}`);
-    if (!res.ok) return map;
+    if (!res.ok) return { map, booksById };
     const data = await res.json();
     for (const book of data.books || []) {
+      booksById.set(book.id, book);
       const bySource = new Map();
       for (const ch of book.chapters || []) {
         const src = ch.sourceId || ch.id.replace(/_p\d+$/, '');
@@ -486,10 +569,10 @@ async function loadExistingCatalogMap() {
         map.set(srcId, chList);
       }
     }
-  } catch {
-    // First run: catalog.json does not exist yet
+  } catch (err) {
+    log.info('existing_catalog', `No existing catalog.json (first run?): ${describeError(err)}`);
   }
-  return map;
+  return { map, booksById };
 }
 
 async function publishCatalog(booksList) {
@@ -509,16 +592,16 @@ async function publishCatalog(booksList) {
 
 async function main() {
   validateEnv();
-  console.log('=== StorySprout Google Drive -> Cloudflare R2 Mirror ===');
-  console.log(`Bucket: ${R2_BUCKET_NAME} | Public CDN: ${PUBLIC_CDN_URL}`);
+  log.info('sync_start', '=== StorySprout Google Drive -> Cloudflare R2 Mirror ===', { remote: true, runId: RUN_ID });
+  log.info('config', `Bucket: ${R2_BUCKET_NAME} | Public CDN: ${PUBLIC_CDN_URL}`);
 
   await ensureBucketCors();
-  const existingMap = await loadExistingCatalogMap();
+  const { map: existingMap, booksById: existingBooksById } = await loadExistingCatalogMap();
   if (existingMap.size > 0) {
-    console.log(`Found existing R2 catalog with ${existingMap.size} already-synced audio tracks (will skip existing).`);
+    log.info('existing_catalog', `Found existing R2 catalog with ${existingMap.size} already-synced audio tracks (will skip existing).`);
   }
 
-  console.log('Scanning Google Drive folders...');
+  log.info('scan', 'Scanning Google Drive folders...');
   const root = await listDriveFolder(DRIVE_FOLDER_ID);
   const rawBooks = [];
 
@@ -549,51 +632,92 @@ async function main() {
     }
   }
 
-  console.log(`Discovered ${rawBooks.length} books in Google Drive.`);
+  log.info('books_discovered', `Discovered ${rawBooks.length} books in Google Drive.`);
   const syncedBooks = [];
 
   for (let bIdx = 0; bIdx < rawBooks.length; bIdx++) {
     const rb = rawBooks[bIdx];
-    console.log(`[${bIdx + 1}/${rawBooks.length}] Syncing "${rb.title}" (${rb.audioFiles.length} file(s))...`);
+    log.info('book_start', `[${bIdx + 1}/${rawBooks.length}] Syncing "${rb.title}" (${rb.audioFiles.length} file(s))...`);
 
     let coverInfo = null;
     if (rb.coverFile) {
       try {
         coverInfo = await syncBookCover(rb.coverFile);
       } catch (err) {
-        console.warn(`  Warning: cover sync failed for "${rb.title}": ${err.message}`);
+        log.warn('cover_failed', `Cover sync failed for "${rb.title}": ${describeError(err)}`, { book: rb.title, coverId: rb.coverFile.id });
       }
     }
 
-    const finalChapters = [];
-    for (let cIdx = 0; cIdx < rb.audioFiles.length; cIdx++) {
-      const af = rb.audioFiles[cIdx];
-      const entries = await syncChapter(af, existingMap);
-      finalChapters.push(...entries);
+    try {
+      const chapterResults = new Array(rb.audioFiles.length);
+      let nextIdx = 0;
+      const concurrency = Math.min(3, rb.audioFiles.length);
+      async function worker() {
+        while (true) {
+          const cIdx = nextIdx++;
+          if (cIdx >= rb.audioFiles.length) return;
+          const af = rb.audioFiles[cIdx];
+          try {
+            chapterResults[cIdx] = await syncChapter(af, existingMap);
+          } catch (err) {
+            err.message = `chapter "${af.name}" (${af.id}): ${err.message}`;
+            throw err;
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      const finalChapters = chapterResults.flat();
+
+      syncedBooks.push({
+        id: rb.id,
+        title: rb.title,
+        series: rb.series,
+        coverId: rb.coverFile ? rb.coverFile.id : null,
+        coverSize: coverInfo ? coverInfo.size : 0,
+        cover: coverInfo ? coverInfo.url : null,
+        chapters: finalChapters,
+      });
+      runStats.books++;
+    } catch (err) {
+      // One bad book must not abort the whole library sync. Keep the last good
+      // version of this book (if it was synced before) so the iPad keeps working.
+      runStats.failedBooks.push(rb.title);
+      log.error('book_failed', `Book "${rb.title}" failed: ${describeError(err)}`, { book: rb.title, bookId: rb.id, stack: err.stack });
+      const previous = existingBooksById.get(rb.id);
+      if (previous) {
+        syncedBooks.push(previous);
+        log.warn('book_kept_previous', `Kept previously synced version of "${rb.title}".`, { book: rb.title });
+      }
     }
 
-    syncedBooks.push({
-      id: rb.id,
-      title: rb.title,
-      series: rb.series,
-      coverId: rb.coverFile ? rb.coverFile.id : null,
-      coverSize: coverInfo ? coverInfo.size : 0,
-      cover: coverInfo ? coverInfo.url : null,
-      chapters: finalChapters,
-    });
-
-    // During first-time initial upload, checkpoint every 5 books; thereafter publish atomically at end
-    if ((existingMap.size === 0 && (bIdx + 1) % 5 === 0) || bIdx === rawBooks.length - 1) {
+    // Checkpoint every 3 newly-added books during initial backfill so progress is never lost
+    if (existingBooksById.size < rawBooks.length && syncedBooks.length > existingBooksById.size && (bIdx + 1) % 3 === 0) {
       await publishCatalog(syncedBooks);
+      await flushRemoteLogs();
     }
   }
 
-  console.log(`\n✓ Sync complete! Published ${syncedBooks.length} books to ${PUBLIC_CDN_URL}/catalog.json`);
+  await publishCatalog(syncedBooks);
+  const summary = `Published ${syncedBooks.length} books to ${PUBLIC_CDN_URL}/catalog.json` +
+    (runStats.failedBooks.length ? ` — ${runStats.failedBooks.length} failed: ${runStats.failedBooks.join(', ')}` : '');
+  log[runStats.failedBooks.length ? 'warn' : 'info']('sync_complete', `\n✓ Sync complete! ${summary}`, {
+    remote: true,
+    books: syncedBooks.length,
+    failedBooks: runStats.failedBooks,
+    warnings: runStats.warnings,
+    errors: runStats.errors,
+    logFile: LOG_FILE,
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error('\nSync failed:', err);
-    process.exit(1);
-  });
+  main()
+    .catch((err) => {
+      log.error('sync_failed', `Sync failed: ${describeError(err)}`, { stack: err && err.stack });
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      await flushRemoteLogs();
+      console.log(`Full log: ${LOG_FILE}`);
+    });
 }

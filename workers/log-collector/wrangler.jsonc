@@ -1,0 +1,22 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "storysprout-logs",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-13",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "storysprout-logs",
+      "database_id": "62935c12-9b40-4143-bee4-08687bb06edd"
+    }
+  ],
+  "triggers": {
+    "crons": ["17 3 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  }
+  // Secret (not stored here): LOG_ADMIN_KEY — set with `npx wrangler secret put LOG_ADMIN_KEY`
+}
