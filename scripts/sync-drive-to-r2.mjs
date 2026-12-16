@@ -550,15 +550,34 @@ async function uploadSplitMp3Parts(af, fullBuf, mime) {
   return out;
 }
 
+export {
+  PUBLIC_CDN_URL,
+  MAX_IPAD_MP3_BYTES,
+  r2HeadSize,
+  r2Put,
+  compressCoverThumbnail,
+  publishCatalog,
+  loadExistingCatalogMap,
+  bookMatchKey,
+};
+
+function bookMatchKey(series, title) {
+  return `${String(series || '').trim().toLowerCase()}::${String(title || '').trim().toLowerCase()}`;
+}
+
 async function loadExistingCatalogMap() {
   const map = new Map();
   const booksById = new Map();
+  const localBooksByKey = new Map();
   try {
     const res = await fetch(`${PUBLIC_CDN_URL}/catalog.json?t=${Date.now()}`);
-    if (!res.ok) return { map, booksById };
+    if (!res.ok) return { map, booksById, localBooksByKey };
     const data = await res.json();
     for (const book of data.books || []) {
       booksById.set(book.id, book);
+      if (String(book.id || '').startsWith('local_')) {
+        localBooksByKey.set(bookMatchKey(book.series, book.title), book);
+      }
       const bySource = new Map();
       for (const ch of book.chapters || []) {
         const src = ch.sourceId || ch.id.replace(/_p\d+$/, '');
@@ -572,7 +591,7 @@ async function loadExistingCatalogMap() {
   } catch (err) {
     log.info('existing_catalog', `No existing catalog.json (first run?): ${describeError(err)}`);
   }
-  return { map, booksById };
+  return { map, booksById, localBooksByKey };
 }
 
 async function publishCatalog(booksList) {
@@ -596,7 +615,7 @@ async function main() {
   log.info('config', `Bucket: ${R2_BUCKET_NAME} | Public CDN: ${PUBLIC_CDN_URL}`);
 
   await ensureBucketCors();
-  const { map: existingMap, booksById: existingBooksById } = await loadExistingCatalogMap();
+  const { map: existingMap, booksById: existingBooksById, localBooksByKey } = await loadExistingCatalogMap();
   if (existingMap.size > 0) {
     log.info('existing_catalog', `Found existing R2 catalog with ${existingMap.size} already-synced audio tracks (will skip existing).`);
   }
@@ -637,10 +656,13 @@ async function main() {
 
   for (let bIdx = 0; bIdx < rawBooks.length; bIdx++) {
     const rb = rawBooks[bIdx];
+    const priorLocal = localBooksByKey.get(bookMatchKey(rb.series, rb.title)) || null;
     log.info('book_start', `[${bIdx + 1}/${rawBooks.length}] Syncing "${rb.title}" (${rb.audioFiles.length} file(s))...`);
 
     let coverInfo = null;
-    if (rb.coverFile) {
+    if (priorLocal && priorLocal.cover) {
+      coverInfo = { url: priorLocal.cover, size: priorLocal.coverSize || 0 };
+    } else if (rb.coverFile) {
       try {
         coverInfo = await syncBookCover(rb.coverFile);
       } catch (err) {
@@ -658,6 +680,16 @@ async function main() {
           if (cIdx >= rb.audioFiles.length) return;
           const af = rb.audioFiles[cIdx];
           try {
+            // If this book was pre-uploaded directly from Mac to R2, reuse its R2 audio objects & chapter IDs
+            if (priorLocal && Array.isArray(priorLocal.chapters)) {
+              const matched = priorLocal.chapters.filter(
+                (ch) => ch.sourceName === af.name && (!af.size || !ch.sourceSize || Number(af.size) === Number(ch.sourceSize))
+              );
+              if (matched.length > 0) {
+                chapterResults[cIdx] = matched.map((ch) => ({ ...ch, sourceId: af.id }));
+                continue;
+              }
+            }
             chapterResults[cIdx] = await syncChapter(af, existingMap);
           } catch (err) {
             err.message = `chapter "${af.name}" (${af.id}): ${err.message}`;
@@ -695,6 +727,25 @@ async function main() {
       await publishCatalog(syncedBooks);
       await flushRemoteLogs();
     }
+  }
+
+  // Preserve any direct local-to-R2 books that haven't been dragged into Google Drive yet
+  const syncedKeys = new Set(syncedBooks.map((b) => bookMatchKey(b.series, b.title)));
+  let preservedLocal = 0;
+  for (const [k, lb] of localBooksByKey.entries()) {
+    if (!syncedKeys.has(k)) {
+      syncedBooks.push(lb);
+      preservedLocal++;
+    }
+  }
+  if (preservedLocal > 0) {
+    syncedBooks.sort((a, b) => {
+      const sa = a.series || a.title;
+      const sb = b.series || b.title;
+      const cmp = naturalCompare(sa, sb);
+      return cmp !== 0 ? cmp : naturalCompare(a.title, b.title);
+    });
+    log.info('preserved_local_books', `Preserved ${preservedLocal} direct-uploaded book(s) not yet in Google Drive.`);
   }
 
   await publishCatalog(syncedBooks);
