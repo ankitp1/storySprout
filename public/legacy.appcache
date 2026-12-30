@@ -6,5 +6,9 @@ CACHE:
 /legacy.html
 /favicon.svg
 
+FALLBACK:
+/ /legacy.html
+
 NETWORK:
+/api/
 *

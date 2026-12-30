@@ -4,7 +4,13 @@
   <meta charset="UTF-8" />
   <!-- No maximum-scale=1.0: iOS 9.3 WebKit disables 0ms fast-tap when zoom is locked! -->
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <!-- Intentionally NO apple-mobile-web-app-capable="yes" here!
+       On iOS 9.3.5, standalone Web.app disables background lock-screen audio,
+       disables IndexedDB, and breaks cold offline AppCache boot. Omitting it
+       makes "Add to Home Screen" create a Safari shortcut that opens in
+       MobileSafari.app where lock-screen audio + offline AppCache work 100%! -->
+  <meta name="apple-mobile-web-app-title" content="StorySprout" />
+  <link rel="apple-touch-icon" href="/favicon.svg" />
   <title>StorySprout</title>
   <!--
     Ultra-lightweight, 100%-offline-capable player for older iPads (iOS 9.3.5 / Safari 9).
@@ -102,6 +108,17 @@
       margin: 0 4px 10px;
       font-size: 13px;
       line-height: 1.35;
+    }
+    .warn-tip {
+      display: none;
+      background: #fffbeb;
+      border: 2px solid #f59e0b;
+      color: #78350f;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin: 0 4px 10px;
+      font-size: 13px;
+      line-height: 1.4;
     }
     .net-banner {
       display: none;
@@ -455,7 +472,7 @@
      - Captures uncaught JS errors and AppCache problems automatically. */
   (function () {
     var ENDPOINT = 'https://storysprout-logs.storysprout.workers.dev/log';
-    var VERSION = 'legacy-2026.12.14';
+    var VERSION = 'legacy-2026.12.30';
     var BUF_KEY = 'ss_log_buf_v1';
     var Q_KEY = 'ss_log_q_v1';
     var DEV_KEY = 'ss_device_id';
@@ -640,7 +657,6 @@
 
     window.addEventListener('online', function () { record('info', 'network_online', 'Device came online', {}); setTimeout(flush, 3000); }, false);
     window.addEventListener('offline', function () { record('info', 'network_offline', 'Device went offline', {}); }, false);
-    document.addEventListener('visibilitychange', function () { if (document.hidden) flush(); }, false);
     window.addEventListener('pagehide', function () { flush(); }, false);
     setTimeout(flush, 8000);
     setInterval(function () { if (queue.length) flush(); }, 90000);
@@ -659,7 +675,14 @@
 
   <div class="wrap">
     <div class="crios-tip" id="criosTip">
-      <strong>Use Safari on this iPad:</strong> Chrome on iOS 9 cannot save large offline audiobooks and lags more due to memory limits. Open this link in <strong>Safari</strong>, download a few books, and tap <strong>Share &rarr; Add to Home Screen</strong>!
+      <strong>Use Safari on this iPad:</strong> Chrome on iOS 9 cannot save large offline audiobooks and lags more due to memory limits. Open this link in <strong>Safari</strong>!
+    </div>
+    <div class="warn-tip" id="standaloneTip">
+      <strong>&#9888; Fix Auto-Lock Audio &amp; No-Wi-Fi Startup:</strong> You opened StorySprout from an older full-screen Home Screen icon. On iOS 9, full-screen Home Screen apps stop audio whenever the iPad locks and cannot open without Wi-Fi.<br>
+      <strong>1-time fix:</strong> Open <strong>story-sprout-ten.vercel.app</strong> directly in <strong>Safari</strong>, wait 3 seconds for <em>&ldquo;&#10003; App ready to open with Wi-Fi OFF&rdquo;</em> at the bottom, delete the old Home Screen icon, and (optional) tap <strong>Share &rarr; Add to Home Screen</strong> again from Safari!
+    </div>
+    <div class="warn-tip" id="privateTip">
+      <strong>&#9888; Turn Off Safari Private Browsing:</strong> Your Safari bar is in dark <strong>Private</strong> mode, which blocks saving books and starting offline on iOS 9. Tap the <strong>Tabs</strong> button (top-right) &rarr; tap <strong>Private</strong> so the Safari bar turns white/gray, then reload!
     </div>
     <div class="net-banner" id="netBanner"></div>
 
@@ -679,6 +702,7 @@
     </div>
     <div class="detail" id="detailView"></div>
     <div style="text-align:center;padding:18px 0 8px;font-size:12px;color:#94a3b8">
+      <div id="appcacheBadge" style="margin-bottom:6px;font-weight:bold;color:#64748b"></div>
       <a href="#logs" id="diagFooterLink" style="color:#64748b;text-decoration:underline">Diagnostics &amp; Error Logs</a>
     </div>
   </div>
@@ -744,6 +768,15 @@
     var apiKey = qparam('k');
     var folderId = qparam('f');
     var cdnUrl = qparam('c');
+    var storageBlocked = false;
+
+    // Detect Safari Private Browsing immediately (on iOS 9 Private Mode, localStorage.setItem throws)
+    try {
+      localStorage.setItem('ss_priv_probe', '1');
+      localStorage.removeItem('ss_priv_probe');
+    } catch (privErr) {
+      storageBlocked = true;
+    }
 
     // Persist config in localStorage and normalize URL to clean /legacy.html for AppCache!
     try {
@@ -789,6 +822,9 @@
     var offlineToggleBtn = document.getElementById('offlineToggleBtn');
     var topTitle = document.getElementById('topTitle');
     var criosTip = document.getElementById('criosTip');
+    var standaloneTip = document.getElementById('standaloneTip');
+    var privateTip = document.getElementById('privateTip');
+    var appcacheBadge = document.getElementById('appcacheBadge');
     var netBanner = document.getElementById('netBanner');
     var filterAllBtn = document.getElementById('filterAllBtn');
     var filterOfflineBtn = document.getElementById('filterOfflineBtn');
@@ -797,6 +833,45 @@
     var ua = navigator.userAgent || '';
     if (ua.indexOf('CriOS') !== -1 && criosTip) {
       criosTip.style.display = 'block';
+    }
+    if (navigator.standalone && standaloneTip) {
+      standaloneTip.style.display = 'block';
+    }
+    if (storageBlocked && privateTip) {
+      privateTip.style.display = 'block';
+    }
+
+    function setAppCacheBadge(txt, ok) {
+      if (!appcacheBadge) return;
+      appcacheBadge.innerHTML = txt;
+      appcacheBadge.style.color = ok ? '#15803d' : '#64748b';
+    }
+    if (window.applicationCache) {
+      try {
+        var acInit = window.applicationCache;
+        if (acInit.status === 1 || acInit.status === 4) {
+          setAppCacheBadge('&#10003; App ready to open with Wi-Fi OFF', true);
+        } else if (!storageBlocked && !navigator.standalone) {
+          setAppCacheBadge('Saving app for Wi-Fi-OFF startup&hellip;', false);
+        }
+        acInit.addEventListener('cached', function () {
+          setAppCacheBadge('&#10003; App ready to open with Wi-Fi OFF', true);
+        }, false);
+        acInit.addEventListener('noupdate', function () {
+          setAppCacheBadge('&#10003; App ready to open with Wi-Fi OFF', true);
+        }, false);
+        acInit.addEventListener('updateready', function () {
+          setAppCacheBadge('&#10003; App updated &amp; ready for Wi-Fi OFF', true);
+        }, false);
+        acInit.addEventListener('downloading', function () {
+          setAppCacheBadge('Updating offline app shell&hellip;', false);
+        }, false);
+        acInit.addEventListener('error', function () {
+          if (acInit.status === 1 || !navigator.onLine) {
+            setAppCacheBadge('&#10003; Running from saved offline app cache', true);
+          }
+        }, false);
+      } catch (e) {}
     }
 
     var manualOfflineMode = false;
@@ -814,6 +889,7 @@
     log.info('boot', 'Legacy player started', {
       appcache: window.applicationCache ? window.applicationCache.status : 'none',
       standalone: !!navigator.standalone,
+      privateMode: storageBlocked,
       idb: !!window.indexedDB,
       websql: !!window.openDatabase
     });
@@ -945,6 +1021,10 @@
     }
 
     function openWebSqlFallback(cb) {
+      if (storageBlocked) {
+        cb(new Error('Turn off Safari Private Browsing (dark toolbar) so books can be saved offline.'));
+        return;
+      }
       if (sqlDb) { cb(null, sqlDb); return; }
       if (typeof window.openDatabase !== 'function') {
         cb(new Error('Offline storage is unavailable in this browser. Make sure Safari Private Browsing is off.'));
@@ -955,6 +1035,10 @@
         db.transaction(function (tx) {
           tx.executeSql('CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, kind TEXT, val TEXT)');
         }, function (err) {
+          if (err && (err.code === 5 || String(err.message || '').indexOf('not authorized') !== -1)) {
+            storageBlocked = true;
+            if (privateTip) privateTip.style.display = 'block';
+          }
           log.error('websql_init_failed', 'WebSQL init failed: ' + (err && err.message ? err.message : 'SQL error'), { code: err && err.code });
           cb(new Error('Could not initialize iPad database: ' + (err && err.message ? err.message : 'SQL error')));
         }, function () {
@@ -989,6 +1073,10 @@
     }
 
     function openOfflineDB(cb, forcedVersion) {
+      if (storageBlocked) {
+        cb(new Error('Turn off Safari Private Browsing (dark toolbar) so books can be saved offline.'));
+        return;
+      }
       if (useWebSql) { openWebSqlFallback(cb); return; }
       if (idbInstance && !forcedVersion) { cb(null, idbInstance); return; }
 
@@ -1004,6 +1092,15 @@
 
       try {
         var req = forcedVersion ? IDB.open(DB_NAME, forcedVersion) : IDB.open(DB_NAME);
+        if (!req) {
+          idbOpening = false;
+          var nullWaiters = idbWaiters.slice(0);
+          idbWaiters = [];
+          openWebSqlFallback(function (sqlErr, sDb) {
+            for (var nw = 0; nw < nullWaiters.length; nw++) nullWaiters[nw](sqlErr, sDb);
+          });
+          return;
+        }
         req.onupgradeneeded = function (e) {
           var db = e.target.result;
           if (!hasStore(db.objectStoreNames, STORE_NAME)) {
@@ -1189,6 +1286,7 @@
     }
 
     function deleteOfflineItem(key, cb) {
+      if (prefetchedNext && prefetchedNext.id === key) revokePrefetchedBlob();
       if (useWebSql) {
         openWebSqlFallback(function (err, db) {
           if (err || !db) { if (cb) cb(err); return; }
@@ -2273,6 +2371,8 @@
     var activeBlobUrl = null;
     var activeOfflineRec = null;
     var preferDataUrl = false;
+    var prefetchedNext = null; // { id, blobUrl } pre-built so chapter transitions while locked run in 0ms!
+    var prefetchingId = '';
     var streamRetryCount = 0;
     var streamRetryTimer = null;
     var offlineNoticeMsg = '';
@@ -2283,6 +2383,40 @@
         try { (window.URL || window.webkitURL).revokeObjectURL(activeBlobUrl); } catch (e) {}
         activeBlobUrl = null;
       }
+    }
+
+    function revokePrefetchedBlob() {
+      prefetchingId = '';
+      if (prefetchedNext && prefetchedNext.blobUrl) {
+        try { (window.URL || window.webkitURL).revokeObjectURL(prefetchedNext.blobUrl); } catch (e) {}
+      }
+      prefetchedNext = null;
+    }
+
+    function prefetchNextOfflineChapter() {
+      if (!current || preferDataUrl) return;
+      var nextIdx = currentChapter + 1;
+      if (nextIdx >= current.chapters.length) return;
+      var nextCh = current.chapters[nextIdx];
+      if (!nextCh || !isChapterSaved(nextCh.id)) return;
+      if ((prefetchedNext && prefetchedNext.id === nextCh.id) || prefetchingId === nextCh.id) return;
+      var U = window.URL || window.webkitURL;
+      if (!U || !U.createObjectURL) return;
+
+      revokePrefetchedBlob();
+      prefetchingId = nextCh.id;
+      var targetBookId = current.id;
+      getOfflineItem(nextCh.id, function (err, rec) {
+        if (prefetchingId !== nextCh.id || !current || current.id !== targetBookId) return;
+        prefetchingId = '';
+        if (!err && rec && rec.buffer) {
+          try {
+            var mime = (rec.meta && rec.meta.mime) || guessMime(nextCh.name, nextCh.mime);
+            var bUrl = U.createObjectURL(new Blob([rec.buffer], { type: mime }));
+            prefetchedNext = { id: nextCh.id, blobUrl: bUrl };
+          } catch (e) {}
+        }
+      });
     }
 
     function clearStreamRetry() {
@@ -2433,11 +2567,20 @@
         streamRetryCount = 0;
         showPlayError('', false);
         activeOfflineRec = null;
+        prefetchNextOfflineChapter();
       });
       audioEl.addEventListener('play', function () { wantPlaying = true; hideResume(); updatePlayIcon(); });
       audioEl.addEventListener('pause', function () {
         if (current && audioEl && audioEl.currentTime > 0) {
           saveProgress(current.id, currentChapter, audioEl.currentTime);
+        }
+        if (wantPlaying && audioEl && !audioEl.ended) {
+          log.debug('audio_paused_external', 'Audio paused by system/lock/controls', {
+            hidden: !!document.hidden,
+            standalone: !!navigator.standalone,
+            at: Math.round(audioEl.currentTime || 0),
+            src: hostOf(audioEl.currentSrc || audioEl.src)
+          });
         }
         updatePlayIcon();
       });
@@ -2451,6 +2594,8 @@
         }
       });
       audioEl.addEventListener('error', function () {
+        // Ignore intentional reset when clearing audioEl src attribute
+        if (!audioEl || !audioEl.getAttribute('src')) return;
         var me = audioEl.error;
         var MEDIA_ERR = { 1: 'ABORTED', 2: 'NETWORK', 3: 'DECODE', 4: 'SRC_NOT_SUPPORTED' };
         log.error('audio_error', 'Audio element error: ' + (me ? (MEDIA_ERR[me.code] || me.code) : 'unknown'), {
@@ -2893,6 +3038,13 @@
       }
 
       if (isChapterSaved(ch.id)) {
+        // Fast synchronous 0ms handoff when advancing chapters while iPad screen is locked!
+        if (prefetchedNext && prefetchedNext.id === ch.id && prefetchedNext.blobUrl) {
+          activeBlobUrl = prefetchedNext.blobUrl;
+          prefetchedNext = null;
+          attachSourceAndStart(activeBlobUrl, true);
+          return;
+        }
         if (pm) { pm.className = 'playmode local'; pm.innerHTML = 'Loading from iPad storage&hellip;'; }
         getOfflineItem(ch.id, function (err, rec) {
           if (token !== playToken) return;
@@ -2948,6 +3100,7 @@
       playToken++;
       clearStreamRetry();
       revokeActiveBlob();
+      revokePrefetchedBlob();
       activeOfflineRec = null;
       hideResume();
       clearSleep();
